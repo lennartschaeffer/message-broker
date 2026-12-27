@@ -29,6 +29,91 @@ type Log struct{
 var log Log
 
 
+// TODO: one index per segment
+
+func StartUp() (error) {
+	// load segments into the log struct
+	segments := 0
+	for {
+		segmentPath := "segment"+strconv.Itoa(segments)+".log"
+		indexPath := "idx"+strconv.Itoa(segments)+".index"
+		_, err := os.Stat(segmentPath)
+		_, idxErr := os.Stat(indexPath)
+		
+		if errors.Is(err, os.ErrNotExist) {
+			if !errors.Is(idxErr, os.ErrNotExist) {
+				return errors.New("found idx file but no corresponding segment")
+			} else {
+				break
+			}
+		}
+
+		if errors.Is(idxErr, os.ErrNotExist) {
+			return errors.New("idx file not found for segment.")
+		} 
+
+		//base offset should be first 4 bytes of the index file
+		idxFp, idxFileErr := os.Open(indexPath)
+		if idxFileErr != nil {
+			return idxFileErr
+		}
+		baseOffsetBytes := make([]byte, 4)
+		if _, readErr := io.ReadFull(idxFp, baseOffsetBytes); readErr != nil {
+			return readErr
+		}
+		baseOffset := int(binary.BigEndian.Uint32(baseOffsetBytes)) //this will be the first offset in the corresponding index
+		log.segments = append(log.segments, Segment{segmentPath: segmentPath, baseOffset: baseOffset})
+	}
+	// check crc's in last segment for any corrupt data
+	lastSegment := log.segments[len(log.segments)-1]
+	lastSegmentInfo, err := os.Stat(lastSegment.segmentPath)
+	if err != nil {
+		return err
+	}
+	lastSegmentSize := int(lastSegmentInfo.Size())
+	lastSegmentFp, err := os.Open(lastSegment.segmentPath)
+	if err != nil {
+		return err
+	}
+
+	byteOffset := 0
+
+	for byteOffset < lastSegmentSize {
+		storedCrc := make([] byte, 4)
+		if _, err := io.ReadFull(lastSegmentFp, storedCrc); err != nil {
+			fmt.Println("error reading crc")
+			return nil
+		}
+		length := make([] byte, 4)
+		if _, err := io.ReadFull(lastSegmentFp, length); err != nil {
+			fmt.Println("error reading length")
+			return nil
+		}
+		n := binary.BigEndian.Uint32(length)
+		data := make([] byte, int(n))
+		if _, err := io.ReadFull(lastSegmentFp, data); err != nil {
+			fmt.Println("error reading data")
+			return nil
+		}
+		combined := slices.Concat(length, data)
+		checksum := crc32.ChecksumIEEE(combined)
+		recomputedCrc := make([] byte, 4)
+		binary.BigEndian.PutUint32(recomputedCrc, checksum)
+
+		if !slices.Equal(storedCrc, recomputedCrc) {
+			// if we find a corrupt record, we have to delete it along with everything that came after
+			fmt.Println("crc does not match. truncating at byte offset: ", byteOffset)
+			os.Truncate(lastSegment.segmentPath, int64(byteOffset))
+			break
+		}
+
+		byteOffset += 8 + int(n)
+	}
+
+	return nil
+}
+
+
 func Append(b [] byte) (error, int) {
 	// get the length of the bytes to store as 4 byte length 
 	n := len(b)
@@ -139,7 +224,7 @@ func ReadWithIndex(offset int) ([]byte) {
 	}
 	n := sz / 8
 	l := 0
-	r := int(n)
+	r := int(n)-1
 	
 	closestOffset := -1 // we want the max offset that is closest to target offset
 	var res []byte = nil
@@ -161,9 +246,7 @@ func ReadWithIndex(offset int) ([]byte) {
 		bytePositionBytes := make([]byte,4)
 
 		_, offsetBytesErr := idxFile.Read(offsetBytes)
-		if errors.Is(offsetBytesErr, io.EOF) {
-			break // dont want to return in this case, just means we finsihed our binary search
-		} else if offsetBytesErr != nil {
+		if offsetBytesErr != nil {
 			return nil
 		}
 
@@ -187,6 +270,10 @@ func ReadWithIndex(offset int) ([]byte) {
 		}
 	}
 
+	if closestOffset == -1 { //didnt find it in the index	
+		return nil
+	}
+
 	segmentPath := ""
 	// find the right segment
 	for i := range log.segments {
@@ -208,13 +295,13 @@ func ReadWithIndex(offset int) ([]byte) {
 
 	for closestOffset <= offset {
 		crc := make([] byte, 4)
-		if _, err := segFd.Read(crc); err != nil {
+		if _, err := io.ReadFull(segFd, crc); err != nil {
 			fmt.Println("error reading crc")
 			return nil
 		}
 		// later we can maybe recompute the crc here to check for a torn write
 		length := make([] byte, 4)
-		if _, err := segFd.Read(length); err != nil {
+		if _, err := io.ReadFull(segFd, length); err != nil {
 			fmt.Println("error reading length")
 			return nil
 		}
@@ -222,7 +309,7 @@ func ReadWithIndex(offset int) ([]byte) {
 		// read n bytes
 		n := binary.BigEndian.Uint32(length)
 		data := make([] byte, int(n))
-		if _, err := segFd.Read(data); err != nil {
+		if _, err := io.ReadFull(segFd, data); err != nil {
 			fmt.Println("error reading data")
 			return nil
 		}
