@@ -8,13 +8,14 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 )
 
-var MAX_BYTE_SIZE int = 1024
-var SEGMENT_PATH string = "segment.log"
+var MAX_PAYLOAD_SIZE int = 5
+var MAX_SEGMENT_SIZE int = 13
 var INDEX_PATH string = "idx.index"
 var latestOffset int = 0
-var latestBytePos int = 0
+var nextBytePos int = 0
 
 type Segment struct {
 	segmentPath string
@@ -25,11 +26,13 @@ type Log struct{
 	segments []Segment
 }
 
+var log Log
+
 
 func Append(b [] byte) (error, int) {
 	// get the length of the bytes to store as 4 byte length 
 	n := len(b)
-	if n > MAX_BYTE_SIZE {
+	if n > MAX_PAYLOAD_SIZE {
 		e := errors.New("data exceeds maximum byte size.")
 		return e, 0
 	}
@@ -48,8 +51,27 @@ func Append(b [] byte) (error, int) {
 	// create frame in the shape [crc checksum] [length] [payload]
 	frame := slices.Concat(checksumBytes, length, payload)
 	
+	// find latest log
+	latestSegmentNum := len(log.segments)-1
+	if latestSegmentNum < 0 { //no segments yet
+		newSegmentPath := "segment" + strconv.Itoa(0) + ".log"
+		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath})
+		latestSegmentNum = 0
+	}
+
+	segmentPath := log.segments[latestSegmentNum].segmentPath
+
+	// if this record will exceeds the max limit of the segment, make a new one and add it there
+	if len(frame) + nextBytePos > MAX_SEGMENT_SIZE {
+		numSegments := len(log.segments)
+		newSegmentPath := "segment" + strconv.Itoa(numSegments) + ".log"
+		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath})
+		nextBytePos = 0
+		segmentPath = newSegmentPath
+	}
+
 	// store frame in the log
-	file, err := os.OpenFile(SEGMENT_PATH, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	file, err := os.OpenFile(segmentPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err, 0
 	}
@@ -72,7 +94,7 @@ func Append(b [] byte) (error, int) {
 	offsetBytes := make([] byte, 4)
 	bytePosition := make([] byte, 4)
 	binary.BigEndian.PutUint32(offsetBytes, uint32(latestOffset))
-	binary.BigEndian.PutUint32(bytePosition, uint32(latestBytePos))
+	binary.BigEndian.PutUint32(bytePosition, uint32(nextBytePos))
 	idxRecord := slices.Concat(offsetBytes, bytePosition)
 
 	if _, err := idxFile.Write(idxRecord); err != nil {
@@ -81,7 +103,15 @@ func Append(b [] byte) (error, int) {
 	}
 
 	latestOffset++
-	latestBytePos += (8 + n)
+	nextBytePos += (8 + n)
+
+	// create new segment case
+	if nextBytePos >= MAX_SEGMENT_SIZE {
+		numSegments := len(log.segments)
+		newSegmentPath := "segment" + strconv.Itoa(numSegments) + ".log"
+		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath})
+		nextBytePos = 0 // reset this back to 0 since we're in a new log
+	}
 
 	return nil, n
 }
@@ -157,8 +187,17 @@ func ReadWithIndex(offset int) ([]byte) {
 		}
 	}
 
+	segmentPath := ""
+	// find the right segment
+	for i := range log.segments {
+		if i == len(log.segments)-1 || (i < len(log.segments)-1 && 
+			(closestOffset >= log.segments[i].baseOffset && closestOffset < log.segments[i+1].baseOffset)){
+			segmentPath = log.segments[i].segmentPath
+			break
+		}
+	}
 	// go to the log file at bytePositionBytes, iterate until we reached the right offset
-	segFd, segmentFileErr := os.Open(SEGMENT_PATH)
+	segFd, segmentFileErr := os.Open(segmentPath)
 	if segmentFileErr != nil {
 		return nil
 	}
@@ -200,8 +239,6 @@ func ReadWithIndex(offset int) ([]byte) {
 
 
 func main(){
-	os.Remove(SEGMENT_PATH)
-	os.Remove(INDEX_PATH)
 	strs := []string{"test1", "test2", "test3"}
 
 	for i := range strs {
