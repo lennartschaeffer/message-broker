@@ -16,6 +16,16 @@ var INDEX_PATH string = "idx.index"
 var latestOffset int = 0
 var latestBytePos int = 0
 
+type Segment struct {
+	segmentPath string
+	baseOffset int
+}
+
+type Log struct{
+	segments []Segment
+}
+
+
 func Append(b [] byte) (error, int) {
 	// get the length of the bytes to store as 4 byte length 
 	n := len(b)
@@ -74,54 +84,6 @@ func Append(b [] byte) (error, int) {
 	latestBytePos += (8 + n)
 
 	return nil, n
-}
-
-func ReadNoIndex(offset int) ([] byte) {
-
-	if offset > latestOffset {
-		fmt.Println("specified offset exceeds max offset")
-		return nil
-	}
-
-	// current offset starts at 0, keep reading bytes until we find the record at the specified offset
-	currOffset := 0
-	file, err := os.Open(SEGMENT_PATH)
-	if err != nil {
-		fmt.Println("error opening segment file")
-		return nil
-	}
-
-	for currOffset != offset+1 {
-		// 4 byte crc, 4 byte length specifying n, n bytes
-		crc := make([] byte, 4)
-		if _, err := file.Read(crc); err != nil {
-			fmt.Println("error reading crc")
-			return nil
-		}
-		// later we can maybe recompute the crc here to check for a torn write
-		length := make([] byte, 4)
-		if _, err := file.Read(length); err != nil {
-			fmt.Println("error reading length")
-			return nil
-		}
-		// TODO: later we can maybe recompute the crc here to check for a torn write
-		// read n bytes
-		n := binary.BigEndian.Uint32(length)
-		data := make([] byte, int(n))
-		if _, err := file.Read(data); err != nil {
-			fmt.Println("error reading data")
-			return nil
-		}
-
-		if currOffset == offset {
-			fmt.Println("here")
-			return data
-		}
-
-		currOffset++
-	}
-
-	return nil
 }
 
 func ReadWithIndex(offset int) ([]byte) {
