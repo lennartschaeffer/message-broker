@@ -7,14 +7,18 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 var MAX_PAYLOAD_SIZE int = 5
 var MAX_SEGMENT_SIZE int = 13
 var latestOffset int = 0
 var nextBytePos int = 0
+const segmentDir = "segments"
+const indexDir = "indexes"
 
 type Segment struct {
 	segmentPath string
@@ -28,78 +32,68 @@ type Log struct{
 
 var lg Log
 
+// helper to build new segment based on baseOffset
+func newSegment(baseOffset int) Segment {
+	segmentPath := filepath.Join(segmentDir, fmt.Sprintf("%020d.log", baseOffset))
+	return Segment{baseOffset: baseOffset, segmentPath: segmentPath, indexPath: indexPathFor(segmentPath)}
+}
+
+// helper to get index path for a segment
+func indexPathFor(segmentPath string) string {
+	base := strings.TrimSuffix(filepath.Base(segmentPath), ".log")
+	return filepath.Join(indexDir, base+".index")
+}
 
 // TODO: store open file handle in segment struct
 
 func StartUp() (error) {
 	// load segments into the log struct
-	segments := 0
-	for {
-		// TODO: use segment folders instead and sort directory to get the segments
-		segmentPath := "segment"+strconv.Itoa(segments)+".log"
-		indexPath := "idx"+strconv.Itoa(segments)+".index"
-		_, err := os.Stat(segmentPath)
-		_, idxErr := os.Stat(indexPath)
-		
-		if errors.Is(err, os.ErrNotExist) {
-			if !errors.Is(idxErr, os.ErrNotExist) {
-				return errors.New("found idx file but no corresponding segment")
-			} else {
-				break
-			}
-		}
+	segmentEntries, err := os.ReadDir(segmentDir)
+	if errors.Is(err, os.ErrNotExist) {return nil}
+	if err != nil { return err }
 
-		if errors.Is(idxErr, os.ErrNotExist) {
-			return errors.New("idx file not found for segment.")
-		} 
+	// the index dir may be missing entirely, indexes get rebuilt into it below
+	if err := os.MkdirAll(indexDir, 0755); err != nil { return err }
 
-		//base offset should be first 4 bytes of the index file
-		idxFp, idxFileErr := os.Open(indexPath)
-		if idxFileErr != nil {
-			return idxFileErr
+	for _, entry := range segmentEntries {
+		baseOffset, err := strconv.Atoi(strings.TrimSuffix(entry.Name(), ".log"))
+		if err != nil {
+			return errors.New("couldnt convert segment name to int")
 		}
-		baseOffsetBytes := make([]byte, 4)
-		if _, readErr := io.ReadFull(idxFp, baseOffsetBytes); readErr != nil {
-			return readErr
-		}
-		baseOffset := int(binary.BigEndian.Uint32(baseOffsetBytes)) //this will be the first offset in the corresponding index
-		lg.segments = append(lg.segments, Segment{segmentPath: segmentPath, baseOffset: baseOffset, indexPath: indexPath})
-		segments++
+		sPath := filepath.Join(segmentDir, entry.Name())
+		lg.segments = append(lg.segments, Segment{baseOffset: baseOffset, segmentPath: sPath, indexPath: indexPathFor(sPath)})
 	}
 
-	if segments == 0 {
+	if len(lg.segments) == 0 {
 		return nil
 	}
 
-	// check last segment and index for any corrupt data
-	lastSegment := lg.segments[len(lg.segments)-1]
-	lastSegmentInfo, err := os.Stat(lastSegment.segmentPath)
-	if err != nil {
-		return err
-	}
-	lastSegmentSize := int(lastSegmentInfo.Size())
-	lastSegmentFp, err := os.Open(lastSegment.segmentPath)
-	if err != nil {
-		return err
-	}
+	// rebuild missing indexes. the last segment is skipped, its index is always rebuilt below
+	for _, seg := range lg.segments[:len(lg.segments)-1] {
+		_, err := os.Stat(seg.indexPath)
+		if err == nil { continue }
+		if !errors.Is(err, os.ErrNotExist) { return err }
 
-	byteOffset := 0
-	var bytePositions []int
-
-	for byteOffset < lastSegmentSize {
-		frame, err := readSegmentRecord(byteOffset, lastSegmentFp)
-		if err != nil { // truncate
-			err := os.Truncate(lastSegment.segmentPath, int64(byteOffset))
-			if err != nil {
-				return err
-			}
-			break
+		bytePositions, validBytes, size, err := scanSegment(seg.segmentPath)
+		if err != nil { return err }
+		// only the last segment can have a torn write, so dont truncate here
+		if validBytes != size {
+			return fmt.Errorf("corrupt record in %s at byte %d", seg.segmentPath, validBytes)
 		}
-		bytePositions = append(bytePositions, byteOffset)
-		byteOffset += 8 + len(frame)
+		if err := rebuildIndex(seg, bytePositions); err != nil { return err }
 	}
 
-	rebuildIndex(lastSegment, bytePositions)
+	// check last segment for any corrupt data, and truncate it
+	lastSegment := lg.segments[len(lg.segments)-1]
+	bytePositions, byteOffset, size, err := scanSegment(lastSegment.segmentPath)
+	if err != nil { return err }
+	if byteOffset != size {
+		if err := os.Truncate(lastSegment.segmentPath, int64(byteOffset)); err != nil {
+			return err
+		}
+	}
+
+	if err := rebuildIndex(lastSegment, bytePositions); err != nil { return err }
 
 	latestOffset = lastSegment.baseOffset + len(bytePositions)
 	nextBytePos = byteOffset
@@ -107,29 +101,53 @@ func StartUp() (error) {
 	return nil
 }
 
-func rebuildIndex(lastSegment Segment, bytePositions []int) (error) {
+// reads records from the start of a segment until the end or the first invalid record.
+// returns the byte position of each valid record, where the valid data ends, and the file size
+func scanSegment(segmentPath string) (bytePositions []int, validBytes int, size int, err error) {
+	segmentFp, err := os.Open(segmentPath)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer segmentFp.Close()
+
+	info, err := segmentFp.Stat()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	size = int(info.Size())
+
+	for validBytes < size {
+		data, err := readSegmentRecord(validBytes, segmentFp)
+		if err != nil {
+			break
+		}
+		bytePositions = append(bytePositions, validBytes)
+		validBytes += 8 + len(data)
+	}
+
+	return bytePositions, validBytes, size, nil
+}
+
+func rebuildIndex(segment Segment, bytePositions []int) (error) {
 	// TODO: do an atomic rebuild with a temp file, fsync, and finally rename
-	indexFp, err := os.Create(lastSegment.indexPath) // create truncates the index file
+	indexFp, err := os.Create(segment.indexPath) // create truncates the index file
 	if err != nil {
 		return err
 	}
 	defer indexFp.Close()
 
-	currByteOffset := 0
-
 	for i := range len(bytePositions) {
-		currOffset := lastSegment.baseOffset + i
+		currOffset := segment.baseOffset + i
 		currOffsetBytes := make([]byte, 4)
 		bytePositionBytes := make([]byte, 4)
 
 		binary.BigEndian.PutUint32(currOffsetBytes, uint32(currOffset))
-		binary.BigEndian.PutUint32(bytePositionBytes, uint32(currByteOffset))
+		binary.BigEndian.PutUint32(bytePositionBytes, uint32(bytePositions[i]))
 
 		indexRecord := slices.Concat(currOffsetBytes, bytePositionBytes)
 		if _, err := indexFp.Write(indexRecord); err != nil {
 			return err
 		}
-		currByteOffset += bytePositions[i]
 	}
 
 	return nil
@@ -198,9 +216,13 @@ func Append(b [] byte) (error, int) {
 	// find latest log
 	latestSegmentNum := len(lg.segments)-1
 	if latestSegmentNum < 0 { //no segments yet
-		newSegmentPath := "segment" + strconv.Itoa(0) + ".log"
-		newIndexPath := "idx" + strconv.Itoa(0) + ".index"
-		lg.segments = append(lg.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath, indexPath: newIndexPath})
+		segDirErr := os.MkdirAll(segmentDir, 0755)
+		if segDirErr != nil {return segDirErr, 0}
+		
+		idxDirErr := os.MkdirAll(indexDir, 0755)
+		if idxDirErr != nil {return idxDirErr, 0}
+
+		lg.segments = append(lg.segments, newSegment(latestOffset))
 		latestSegmentNum = 0
 	}
 
@@ -209,13 +231,11 @@ func Append(b [] byte) (error, int) {
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
 	if len(frame) + nextBytePos > MAX_SEGMENT_SIZE {
-		numSegments := len(lg.segments)
-		newSegmentPath := "segment" + strconv.Itoa(numSegments) + ".log"
-		newIndexPath := "idx" + strconv.Itoa(numSegments) + ".index"
-		lg.segments = append(lg.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath, indexPath: newIndexPath})
+		seg := newSegment(latestOffset)
+		lg.segments = append(lg.segments, seg)
 		nextBytePos = 0
-		segmentPath = newSegmentPath
-		indexPath = newIndexPath
+		segmentPath = seg.segmentPath
+		indexPath = seg.indexPath
 	}
 
 	// store frame in the log
