@@ -13,12 +13,12 @@ import (
 
 var MAX_PAYLOAD_SIZE int = 5
 var MAX_SEGMENT_SIZE int = 13
-var INDEX_PATH string = "idx.index"
 var latestOffset int = 0
 var nextBytePos int = 0
 
 type Segment struct {
 	segmentPath string
+	indexPath string
 	baseOffset int
 }
 
@@ -30,6 +30,7 @@ var log Log
 
 
 // TODO: one index per segment
+// TODO: store open file handle in segment struct
 
 func StartUp() (error) {
 	// load segments into the log struct
@@ -62,8 +63,14 @@ func StartUp() (error) {
 			return readErr
 		}
 		baseOffset := int(binary.BigEndian.Uint32(baseOffsetBytes)) //this will be the first offset in the corresponding index
-		log.segments = append(log.segments, Segment{segmentPath: segmentPath, baseOffset: baseOffset})
+		log.segments = append(log.segments, Segment{segmentPath: segmentPath, baseOffset: baseOffset, indexPath: indexPath})
+		segments++
 	}
+
+	if segments == 0 {
+		return nil
+	}
+
 	// check crc's in last segment for any corrupt data
 	lastSegment := log.segments[len(log.segments)-1]
 	lastSegmentInfo, err := os.Stat(lastSegment.segmentPath)
@@ -75,6 +82,12 @@ func StartUp() (error) {
 	if err != nil {
 		return err
 	}
+
+	lastIndexInfo, err := os.Stat(lastSegment.indexPath)
+	if err != nil {
+		return err
+	}
+	lastIndexSize := int(lastIndexInfo.Size())
 
 	byteOffset := 0
 
@@ -103,12 +116,18 @@ func StartUp() (error) {
 		if !slices.Equal(storedCrc, recomputedCrc) {
 			// if we find a corrupt record, we have to delete it along with everything that came after
 			fmt.Println("crc does not match. truncating at byte offset: ", byteOffset)
-			os.Truncate(lastSegment.segmentPath, int64(byteOffset))
+			err := os.Truncate(lastSegment.segmentPath, int64(byteOffset))
+			if err != nil {
+				return err
+			}
 			break
 		}
 
 		byteOffset += 8 + int(n)
 	}
+
+	latestOffset = lastSegment.baseOffset + (lastIndexSize / 8)
+	nextBytePos = byteOffset
 
 	return nil
 }
@@ -140,19 +159,23 @@ func Append(b [] byte) (error, int) {
 	latestSegmentNum := len(log.segments)-1
 	if latestSegmentNum < 0 { //no segments yet
 		newSegmentPath := "segment" + strconv.Itoa(0) + ".log"
-		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath})
+		newIndexPath := "idx" + strconv.Itoa(0) + ".index"
+		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath, indexPath: newIndexPath})
 		latestSegmentNum = 0
 	}
 
 	segmentPath := log.segments[latestSegmentNum].segmentPath
+	indexPath := log.segments[latestSegmentNum].indexPath
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
 	if len(frame) + nextBytePos > MAX_SEGMENT_SIZE {
 		numSegments := len(log.segments)
 		newSegmentPath := "segment" + strconv.Itoa(numSegments) + ".log"
-		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath})
+		newIndexPath := "idx" + strconv.Itoa(numSegments) + ".index"
+		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath, indexPath: newIndexPath})
 		nextBytePos = 0
 		segmentPath = newSegmentPath
+		indexPath = newIndexPath
 	}
 
 	// store frame in the log
@@ -171,7 +194,7 @@ func Append(b [] byte) (error, int) {
 	}
 
 	// add current offset's byte position to the index
-	idxFile, err := os.OpenFile(INDEX_PATH, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	idxFile, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err, 0
 	}
@@ -190,20 +213,10 @@ func Append(b [] byte) (error, int) {
 	latestOffset++
 	nextBytePos += (8 + n)
 
-	// create new segment case
-	if nextBytePos >= MAX_SEGMENT_SIZE {
-		numSegments := len(log.segments)
-		newSegmentPath := "segment" + strconv.Itoa(numSegments) + ".log"
-		log.segments = append(log.segments, Segment{baseOffset: latestOffset, segmentPath: newSegmentPath})
-		nextBytePos = 0 // reset this back to 0 since we're in a new log
-	}
-
 	return nil, n
 }
 
 func ReadWithIndex(offset int) ([]byte) {
-	// binary search the index file
-	// filesize = B bytes, then number of records is B / 8
 	/**
 		while l <= r
 			calc m
@@ -213,7 +226,42 @@ func ReadWithIndex(offset int) ([]byte) {
 
 		return the best so far
 	**/
-	info, err := os.Stat(INDEX_PATH)
+
+	// to find the right index, we read the base offset and the size of the index file (N). if baseOffset <= offset <= baseOffset + N/8 then this is the correct index file
+	// 3 -> 24 bytes, so offset 3 i.e. 24/8 doesnt exist in this one
+	targetSegment := Segment{}
+	for i := range log.segments {	
+		info, err := os.Stat(log.segments[i].indexPath)
+		if err != nil {
+			return nil
+		}
+		N := int(info.Size())
+		if N % 8 != 0 {
+			fmt.Println("error, index not divisible by 8")
+			return nil
+		}
+		baseOffsetBytes := make([]byte, 4)
+		idxFd, err := os.Open(log.segments[i].indexPath)
+		if err != nil {
+			return nil
+		}
+		if _, err := io.ReadFull(idxFd, baseOffsetBytes); err != nil {
+			return nil
+		}
+		baseOffset := int(binary.BigEndian.Uint32(baseOffsetBytes))
+		
+		maxOffset := baseOffset + (N / 8) - 1 // -1 because offsets are 0 indexed
+		if baseOffset <= offset && offset <= maxOffset {
+			targetSegment = log.segments[i]
+			break
+		}
+	}
+
+	if targetSegment.indexPath == "" || targetSegment.segmentPath == "" {
+		return nil
+	}
+
+	info, err := os.Stat(targetSegment.indexPath)
 	if err != nil {
 		return nil
 	}
@@ -229,7 +277,7 @@ func ReadWithIndex(offset int) ([]byte) {
 	closestOffset := -1 // we want the max offset that is closest to target offset
 	var res []byte = nil
 
-	idxFile, err := os.Open(INDEX_PATH)
+	idxFile, err := os.Open(targetSegment.indexPath)
 	if err != nil {
 		return nil
 	}
@@ -274,15 +322,7 @@ func ReadWithIndex(offset int) ([]byte) {
 		return nil
 	}
 
-	segmentPath := ""
-	// find the right segment
-	for i := range log.segments {
-		if i == len(log.segments)-1 || (i < len(log.segments)-1 && 
-			(closestOffset >= log.segments[i].baseOffset && closestOffset < log.segments[i+1].baseOffset)){
-			segmentPath = log.segments[i].segmentPath
-			break
-		}
-	}
+	segmentPath := targetSegment.segmentPath
 	// go to the log file at bytePositionBytes, iterate until we reached the right offset
 	segFd, segmentFileErr := os.Open(segmentPath)
 	if segmentFileErr != nil {
@@ -326,19 +366,22 @@ func ReadWithIndex(offset int) ([]byte) {
 
 
 func main(){
-	strs := []string{"test1", "test2", "test3"}
+	StartUp()
+	// strs := []string{"test1", "test2", "test3"}
+	// strs := []string{"test4", "test5", "test6"}
+	// strs := []string{"test7", "test8", "test9"}
 
-	for i := range strs {
-		b := []byte(strs[i])
-		err, n := Append(b)
-		if err != nil {
-			fmt.Println("err ", err)
-		} else {
-			fmt.Printf("wrote %d bytes\n", n)
-		}
-	}
+	// for i := range strs {
+	// 	b := []byte(strs[i])
+	// 	err, n := Append(b)
+	// 	if err != nil {
+	// 		fmt.Println("err ", err)
+	// 	} else {
+	// 		fmt.Printf("wrote %d bytes\n", n)
+	// 	}
+	// }
 
-	for i := range strs {
+	for i := range 9 {
 		offset := i
 		res := ReadWithIndex(offset)
 		if res == nil {
