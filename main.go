@@ -107,22 +107,25 @@ func StartUp() (error) {
 
 	rebuildIndex(lastSegment, validCnt)
 
-	latestOffset = lastSegment.baseOffset + (lastIndexSize / 8)
+	latestOffset = lastSegment.baseOffset + validCnt
 	nextBytePos = byteOffset
 
 	return nil
 }
 
 func rebuildIndex(lastSegment Segment, validCnt int) (error) {
+	// TODO: do an atomic rebuild with a temp file, fsync, and finally rename
 	indexFp, err := os.Create(lastSegment.indexPath) // create truncates the index file
 	if err != nil {
-		return nil
+		return err
 	}
 	defer indexFp.Close()
 
 	currByteOffset := 0
 	segFp, err := os.Open(lastSegment.segmentPath)
+	defer segFp.Close()
 
+	// TODO: pass the positions (byteOffset int[]) in instead of re-scanning
 	for i := range validCnt {
 		currOffset := lastSegment.baseOffset + i
 		currOffsetBytes := make([]byte, 4)
@@ -378,12 +381,14 @@ func ReadWithIndex(offset int) ([]byte) {
 		return nil
 	}
 
-	if _, seekErr := segFd.Seek(int64(binary.BigEndian.Uint32(res)), io.SeekStart); seekErr != nil {
+	pos := int(binary.BigEndian.Uint32(res))
+
+	if _, seekErr := segFd.Seek(int64(pos), io.SeekStart); seekErr != nil {
 		return nil
 	}
 
 	for closestOffset <= offset {
-		data, err := readSegmentRecord(nextBytePos, segFd)
+		data, err := readSegmentRecord(pos, segFd)
 		if err != nil {
 			return nil
 		}
@@ -393,6 +398,7 @@ func ReadWithIndex(offset int) ([]byte) {
 		}
 
 		closestOffset++
+		pos += 8 + len(data)
 	}
 
 	return nil
