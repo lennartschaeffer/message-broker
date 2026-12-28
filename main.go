@@ -266,33 +266,16 @@ func ReadWithIndex(offset int) ([]byte) {
 
 		return the best so far
 	**/
+	if offset >= latestOffset {
+		return nil
+	}
 
-	// to find the right index, we read the base offset and the size of the index file (N). if baseOffset <= offset <= baseOffset + N/8 then this is the correct index file
+	// the target segment will be the last segment where the base offset is <= offset
 	targetSegment := Segment{}
 	for i := range lg.segments {	
-		info, err := os.Stat(lg.segments[i].indexPath)
-		if err != nil {
-			return nil
-		}
-		N := int(info.Size())
-		if N % 8 != 0 {
-			fmt.Println("error, index not divisible by 8")
-			return nil
-		}
-		baseOffsetBytes := make([]byte, 4)
-		idxFd, err := os.Open(lg.segments[i].indexPath)
-		if err != nil {
-			return nil
-		}
-		if _, err := io.ReadFull(idxFd, baseOffsetBytes); err != nil {
-			return nil
-		}
-		baseOffset := int(binary.BigEndian.Uint32(baseOffsetBytes))
-		
-		maxOffset := baseOffset + (N / 8) - 1 // -1 because offsets are 0 indexed
-		if baseOffset <= offset && offset <= maxOffset {
-			targetSegment = lg.segments[i]
-			break
+		seg := lg.segments[i]
+		if seg.baseOffset <= offset {
+			targetSegment = seg
 		}
 	}
 
