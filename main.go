@@ -128,29 +128,54 @@ func scanSegment(segmentPath string) (bytePositions []int, validBytes int, size 
 	return bytePositions, validBytes, size, nil
 }
 
+// writes the index to a temp file and renames it into place, so a crash
+// never leaves a partial file at the real index path
 func rebuildIndex(segment Segment, bytePositions []int) (error) {
-	// TODO: do an atomic rebuild with a temp file, fsync, and finally rename
-	indexFp, err := os.Create(segment.indexPath) // create truncates the index file
+	var records []byte
+	for i, bytePosition := range bytePositions {
+		records = binary.BigEndian.AppendUint32(records, uint32(segment.baseOffset+i))
+		records = binary.BigEndian.AppendUint32(records, uint32(bytePosition))
+	}
+
+	// fixed name, so a temp file left by a crash gets overwritten by the next rebuild
+	tmpPath := segment.indexPath + ".tmp"
+	if err := writeAndSync(tmpPath, records); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, segment.indexPath); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+
+	// the rename itself is only durable once the directory is synced
+	return syncPath(filepath.Dir(segment.indexPath))
+}
+
+func writeAndSync(path string, data []byte) error {
+	fp, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	defer indexFp.Close()
+	defer fp.Close()
 
-	for i := range len(bytePositions) {
-		currOffset := segment.baseOffset + i
-		currOffsetBytes := make([]byte, 4)
-		bytePositionBytes := make([]byte, 4)
-
-		binary.BigEndian.PutUint32(currOffsetBytes, uint32(currOffset))
-		binary.BigEndian.PutUint32(bytePositionBytes, uint32(bytePositions[i]))
-
-		indexRecord := slices.Concat(currOffsetBytes, bytePositionBytes)
-		if _, err := indexFp.Write(indexRecord); err != nil {
-			return err
-		}
+	if _, err := fp.Write(data); err != nil {
+		return err
 	}
+	if err := fp.Sync(); err != nil {
+		return err
+	}
+	return fp.Close()
+}
 
-	return nil
+// fsyncs an existing file or directory
+func syncPath(path string) error {
+	fd, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	return fd.Sync()
 }
 
 // reads a segment record at byteOffset, checks and validates CRC, checks payload size, returns the data
@@ -231,6 +256,9 @@ func Append(b [] byte) (error, int) {
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
 	if len(frame) + nextBytePos > MAX_SEGMENT_SIZE {
+		if err := syncPath(indexPath); err != nil { // rolling over so we fsync the previous index
+			return err, 0
+		}
 		seg := newSegment(latestOffset)
 		lg.segments = append(lg.segments, seg)
 		nextBytePos = 0
@@ -238,22 +266,28 @@ func Append(b [] byte) (error, int) {
 		indexPath = seg.indexPath
 	}
 
-	// store frame in the log
-	file, err := os.OpenFile(segmentPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	segFd, err := os.OpenFile(segmentPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err, 0
 	}
+	defer segFd.Close()
 
-	if _, err := file.Write(frame); err != nil {
-		file.Close()
+	// write and sync each segment record
+	if _, err := segFd.Write(frame); err != nil {
+		return err, 0
+	}
+	if err := segFd.Sync(); err != nil {
 		return err, 0
 	}
 
-	if err := file.Close(); err != nil {
-		return err, 0
+	// first record in this segment, so the file was just created: persist its name too
+	if nextBytePos == 0 {
+		if err := syncPath(segmentDir); err != nil {
+			return err, 0
+		}
 	}
 
-	// add current offset's byte position to the index
+	// add current offset's byte position to the index, only sync on a roll since indexes can be rebuilt
 	idxFile, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err, 0
