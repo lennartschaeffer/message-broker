@@ -31,51 +31,11 @@ var lg Log
 
 // TODO: store open file handle in segment struct
 
-func TruncateLog(byteOffset int, segmentPath string, indexPath string) (error){
-	err := os.Truncate(segmentPath, int64(byteOffset))
-	if err != nil {
-		return err
-	}
-	//truncate index
-	idxFp, err := os.Open(indexPath)
-	
-	if err!= nil {
-		return err
-	}
-
-	targetByteOffsetBytes := make([] byte, 4)
-	binary.BigEndian.PutUint32(targetByteOffsetBytes, uint32(byteOffset))
-
-	indexByteOffset := 0
-
-	for {
-		offsetBytes := make([] byte, 4)
-		byteOffsetBytes := make([] byte, 4)
-		if _, err := io.ReadFull(idxFp, offsetBytes); err != nil {
-			return err 
-		}
-		if _, err := io.ReadFull(idxFp, byteOffsetBytes); err != nil {
-			return err 
-		}
-
-		if slices.Compare(byteOffsetBytes, targetByteOffsetBytes) == 0 {
-			fmt.Println("truncating index at byte ", indexByteOffset)
-			err := os.Truncate(indexPath, int64(indexByteOffset))
-			if err != nil {
-				return err
-			}
-			break
-		}
-		indexByteOffset += 8
-	}
-
-	return nil
-}
-
 func StartUp() (error) {
 	// load segments into the log struct
 	segments := 0
 	for {
+		// TODO: use segment folders instead and sort directory to get the segments
 		segmentPath := "segment"+strconv.Itoa(segments)+".log"
 		indexPath := "idx"+strconv.Itoa(segments)+".index"
 		_, err := os.Stat(segmentPath)
@@ -133,42 +93,15 @@ func StartUp() (error) {
 	validCnt := 0 // valid record count, baseOffset + validCnt determines the offset
 
 	for byteOffset < lastSegmentSize {
-		storedCrc := make([] byte, 4)
-		_, crcErr := io.ReadFull(lastSegmentFp, storedCrc)
-		length := make([] byte, 4)
-		_, lengthErr := io.ReadFull(lastSegmentFp, length)
-		n := binary.BigEndian.Uint32(length)
-		if n > uint32(MAX_PAYLOAD_SIZE) {
-			return errors.New("payload exceeds max size")
-		}
-		data := make([] byte, int(n))
-		_, dataErr := io.ReadFull(lastSegmentFp, data)
-
-		if crcErr != nil || lengthErr != nil || dataErr != nil {
-			fmt.Println("bytes do not match specified length, truncating at byte offset: ", byteOffset)
+		frame, err := readSegmentRecord(byteOffset, lastSegmentFp)
+		if err != nil { // truncate
 			err := os.Truncate(lastSegment.segmentPath, int64(byteOffset))
 			if err != nil {
 				return err
 			}
 			break
 		}
-		
-		combined := slices.Concat(length, data)
-		checksum := crc32.ChecksumIEEE(combined)
-		recomputedCrc := make([] byte, 4)
-		binary.BigEndian.PutUint32(recomputedCrc, checksum)
-
-		if !slices.Equal(storedCrc, recomputedCrc) {
-			// if we find a corrupt record, we have to delete it along with everything that came after
-			fmt.Println("crc does not match. truncating at byte offset: ", byteOffset)
-			err := os.Truncate(lastSegment.segmentPath, int64(byteOffset))
-			if err != nil {
-				return err
-			}
-			break
-		}
-
-		byteOffset += 8 + int(n)
+		byteOffset += 8 + len(frame)
 		validCnt++
 	}
 
@@ -186,9 +119,68 @@ func rebuildIndex(lastSegment Segment, validCnt int) (error) {
 		return nil
 	}
 	defer indexFp.Close()
-	// validCnt times we have to recreate the records
+
+	currByteOffset := 0
+	segFp, err := os.Open(lastSegment.segmentPath)
+
+	for i := range validCnt {
+		currOffset := lastSegment.baseOffset + i
+		currOffsetBytes := make([]byte, 4)
+		bytePositionBytes := make([]byte, 4)
+		data, err := readSegmentRecord(currByteOffset, segFp)
+		if err != nil {
+			return err
+		}
+
+		binary.BigEndian.PutUint32(currOffsetBytes, uint32(currOffset))
+		binary.BigEndian.PutUint32(bytePositionBytes, uint32(currByteOffset))
+
+		indexRecord := slices.Concat(currOffsetBytes, bytePositionBytes)
+		if _, err := indexFp.Write(indexRecord); err != nil {
+			return err
+		}
+		currByteOffset += 8 + len(data)
+	}
 
 	return nil
+}
+
+// reads a segment record at byteOffset, checks and validates CRC, checks payload size, returns the data
+func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
+	if _, err := segmentFp.Seek(int64(byteOffset), io.SeekStart); err != nil {
+		return nil, err
+	}
+
+	storedCrc := make([] byte, 4)
+	_, crcErr := io.ReadFull(segmentFp, storedCrc)
+	length := make([] byte, 4)
+	_, lengthErr := io.ReadFull(segmentFp, length)
+
+	if crcErr != nil || lengthErr != nil {
+		return nil, errors.New("error reading crc or length")
+	}
+
+	n := binary.BigEndian.Uint32(length)
+	if n > uint32(MAX_PAYLOAD_SIZE) {
+		return nil, errors.New("payload exceeds max size")
+	}
+
+	data := make([] byte, int(n))
+	_, dataErr := io.ReadFull(segmentFp, data)
+	if dataErr != nil {
+		return nil, errors.New("error reading data")
+	}
+	
+	combined := slices.Concat(length, data)
+	checksum := crc32.ChecksumIEEE(combined)
+	recomputedCrc := make([] byte, 4)
+	binary.BigEndian.PutUint32(recomputedCrc, checksum)
+
+	if !slices.Equal(storedCrc, recomputedCrc) {
+		return nil, errors.New("error, recomputed crc does not match")
+	}
+
+	return data, nil
 }
 
 func Append(b [] byte) (error, int) {
@@ -286,7 +278,6 @@ func ReadWithIndex(offset int) ([]byte) {
 	**/
 
 	// to find the right index, we read the base offset and the size of the index file (N). if baseOffset <= offset <= baseOffset + N/8 then this is the correct index file
-	// 3 -> 24 bytes, so offset 3 i.e. 24/8 doesnt exist in this one
 	targetSegment := Segment{}
 	for i := range lg.segments {	
 		info, err := os.Stat(lg.segments[i].indexPath)
@@ -392,23 +383,8 @@ func ReadWithIndex(offset int) ([]byte) {
 	}
 
 	for closestOffset <= offset {
-		crc := make([] byte, 4)
-		if _, err := io.ReadFull(segFd, crc); err != nil {
-			fmt.Println("error reading crc")
-			return nil
-		}
-		// later we can maybe recompute the crc here to check for a torn write
-		length := make([] byte, 4)
-		if _, err := io.ReadFull(segFd, length); err != nil {
-			fmt.Println("error reading length")
-			return nil
-		}
-		// TODO: later we can maybe recompute the crc here to check for a torn write
-		// read n bytes
-		n := binary.BigEndian.Uint32(length)
-		data := make([] byte, int(n))
-		if _, err := io.ReadFull(segFd, data); err != nil {
-			fmt.Println("error reading data")
+		data, err := readSegmentRecord(nextBytePos, segFd)
+		if err != nil {
 			return nil
 		}
 
