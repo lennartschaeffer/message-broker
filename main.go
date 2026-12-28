@@ -71,7 +71,7 @@ func StartUp() (error) {
 		return nil
 	}
 
-	// check crc's in last segment for any corrupt data
+	// check last segment and index for any corrupt data
 	lastSegment := lg.segments[len(lg.segments)-1]
 	lastSegmentInfo, err := os.Stat(lastSegment.segmentPath)
 	if err != nil {
@@ -83,14 +83,8 @@ func StartUp() (error) {
 		return err
 	}
 
-	lastIndexInfo, err := os.Stat(lastSegment.indexPath)
-	if err != nil {
-		return err
-	}
-	lastIndexSize := int(lastIndexInfo.Size())
-
 	byteOffset := 0
-	validCnt := 0 // valid record count, baseOffset + validCnt determines the offset
+	var bytePositions []int
 
 	for byteOffset < lastSegmentSize {
 		frame, err := readSegmentRecord(byteOffset, lastSegmentFp)
@@ -101,19 +95,19 @@ func StartUp() (error) {
 			}
 			break
 		}
+		bytePositions = append(bytePositions, byteOffset)
 		byteOffset += 8 + len(frame)
-		validCnt++
 	}
 
-	rebuildIndex(lastSegment, validCnt)
+	rebuildIndex(lastSegment, bytePositions)
 
-	latestOffset = lastSegment.baseOffset + validCnt
+	latestOffset = lastSegment.baseOffset + len(bytePositions)
 	nextBytePos = byteOffset
 
 	return nil
 }
 
-func rebuildIndex(lastSegment Segment, validCnt int) (error) {
+func rebuildIndex(lastSegment Segment, bytePositions []int) (error) {
 	// TODO: do an atomic rebuild with a temp file, fsync, and finally rename
 	indexFp, err := os.Create(lastSegment.indexPath) // create truncates the index file
 	if err != nil {
@@ -122,18 +116,11 @@ func rebuildIndex(lastSegment Segment, validCnt int) (error) {
 	defer indexFp.Close()
 
 	currByteOffset := 0
-	segFp, err := os.Open(lastSegment.segmentPath)
-	defer segFp.Close()
 
-	// TODO: pass the positions (byteOffset int[]) in instead of re-scanning
-	for i := range validCnt {
+	for i := range len(bytePositions) {
 		currOffset := lastSegment.baseOffset + i
 		currOffsetBytes := make([]byte, 4)
 		bytePositionBytes := make([]byte, 4)
-		data, err := readSegmentRecord(currByteOffset, segFp)
-		if err != nil {
-			return err
-		}
 
 		binary.BigEndian.PutUint32(currOffsetBytes, uint32(currOffset))
 		binary.BigEndian.PutUint32(bytePositionBytes, uint32(currByteOffset))
@@ -142,7 +129,7 @@ func rebuildIndex(lastSegment Segment, validCnt int) (error) {
 		if _, err := indexFp.Write(indexRecord); err != nil {
 			return err
 		}
-		currByteOffset += 8 + len(data)
+		currByteOffset += bytePositions[i]
 	}
 
 	return nil
