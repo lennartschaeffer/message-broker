@@ -17,15 +17,15 @@ import (
 const headerSize int = 8
 
 type Config struct {
-	MaxPayloadSize int 
-	MaxSegmentSize int 
+	MaxPayloadBytes int 
+	MaxSegmentBytes int 
 	MaxLogBytes int 
 }
 
 func (c Config) validate() error {
 	// every record Append allows has to fit in a segment
-	if largest := headerSize + c.MaxPayloadSize; largest > c.MaxSegmentSize {
-		return fmt.Errorf("MaxSegmentSize (%d) is too small for the largest record (%d)", c.MaxSegmentSize, largest)
+	if largest := headerSize + c.MaxPayloadBytes; largest > c.MaxSegmentBytes {
+		return fmt.Errorf("MaxSegmentBytes (%d) is too small for the largest record (%d)", c.MaxSegmentBytes, largest)
 	}
 	// forgetting to set it would delete everything but the active segment
 	if c.MaxLogBytes <= 0 {
@@ -313,7 +313,7 @@ func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
 	}
 
 	n := binary.BigEndian.Uint32(length)
-	// checked against the file and not MaxPayloadSize, since lowering that
+	// checked against the file and not MaxPayloadBytes, since lowering that
 	// would make recovery truncate valid records that were written before
 	if int64(n) > bytesLeft - int64(headerSize) {
 		return nil, fmt.Errorf("%w: length runs past the end of the file", errCorrupt)
@@ -340,7 +340,7 @@ func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
 func (l *Log) Append(b [] byte) (int, error) {
 	// get the length of the bytes to store as 4 byte length
 	n := len(b)
-	if n > l.cfg.MaxPayloadSize {
+	if n > l.cfg.MaxPayloadBytes {
 		return 0, errors.New("data exceeds maximum byte size")
 	}
 	length := make([] byte, 4)
@@ -362,7 +362,7 @@ func (l *Log) Append(b [] byte) (int, error) {
 	seg := l.activeSegment()
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
-	if len(frame) + seg.size > l.cfg.MaxSegmentSize {
+	if len(frame) + seg.size > l.cfg.MaxSegmentBytes {
 		if err := seg.index.Sync(); err != nil { // rolling over so we fsync the previous index
 			return 0, err
 		}
@@ -500,7 +500,7 @@ func (l *Log) Read(offset int) ([]byte, error) {
 
 
 func main(){
-	l, err := Open(".", Config{MaxPayloadSize: 5, MaxSegmentSize: 13, MaxLogBytes: 1024})
+	l, err := Open(".", Config{MaxPayloadBytes: 5, MaxSegmentBytes: 13, MaxLogBytes: 1024})
 	if err != nil {
 		fmt.Println("error opening log:", err)
 		os.Exit(1)

@@ -24,7 +24,7 @@ const (
 )
 
 func testConfig(maxLogBytes int) Config {
-	return Config{MaxPayloadSize: payloadSize, MaxSegmentSize: maxSegmentSize, MaxLogBytes: maxLogBytes}
+	return Config{MaxPayloadBytes: payloadSize, MaxSegmentBytes: maxSegmentSize, MaxLogBytes: maxLogBytes}
 }
 
 func payload(offset int) []byte {
@@ -156,8 +156,8 @@ func must(t *testing.T, err error) {
 
 func TestOpenRejectsBadConfig(t *testing.T) {
 	tests := map[string]Config{
-		"record can't fit in a segment": {MaxPayloadSize: 5, MaxSegmentSize: 12, MaxLogBytes: 100},
-		"MaxLogBytes not set":           {MaxPayloadSize: 5, MaxSegmentSize: 13},
+		"record can't fit in a segment": {MaxPayloadBytes: 5, MaxSegmentBytes: 12, MaxLogBytes: 100},
+		"MaxLogBytes not set":           {MaxPayloadBytes: 5, MaxSegmentBytes: 13},
 		"empty":                         {},
 	}
 	for name, cfg := range tests {
@@ -178,7 +178,7 @@ func TestSegmentSizes(t *testing.T) {
 	for _, size := range []int{13, 14, 26, 1000} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			cfg := testConfig(noLimit)
-			cfg.MaxSegmentSize = size
+			cfg.MaxSegmentBytes = size
 			l := mustOpenConfig(t, t.TempDir(), cfg)
 			appendRecords(t, l, 0, 20)
 			checkLog(t, l, 0, 20)
@@ -201,7 +201,7 @@ func TestLoweredLimitsKeepOldRecords(t *testing.T) {
 	appendRecords(t, l, 0, n)
 	mustClose(t, l)
 
-	l = mustOpenConfig(t, l.dir, Config{MaxPayloadSize: 1, MaxSegmentSize: 9, MaxLogBytes: noLimit})
+	l = mustOpenConfig(t, l.dir, Config{MaxPayloadBytes: 1, MaxSegmentBytes: 9, MaxLogBytes: noLimit})
 	checkLog(t, l, 0, n)
 	if _, err := l.Append(payload(n)); err == nil {
 		t.Error("Append accepted a payload over the new limit")
@@ -236,7 +236,7 @@ func TestAppendEmptyPayload(t *testing.T) {
 func TestAppendRejectsOversizedPayload(t *testing.T) {
 	l := mustOpen(t, t.TempDir(), noLimit)
 	if _, err := l.Append(make([]byte, payloadSize+1)); err == nil {
-		t.Error("Append accepted a payload over MaxPayloadSize")
+		t.Error("Append accepted a payload over MaxPayloadBytes")
 	}
 	// the rejected record must not use up an offset
 	appendRecords(t, l, 0, 2)
