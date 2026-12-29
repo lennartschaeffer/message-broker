@@ -13,8 +13,26 @@ import (
 	"strings"
 )
 
-var MAX_PAYLOAD_SIZE int = 5
-var MAX_SEGMENT_SIZE int = 13
+// 4 byte crc + 4 byte length
+const headerSize int = 8
+
+type Config struct {
+	MaxPayloadSize int 
+	MaxSegmentSize int 
+	MaxLogBytes int 
+}
+
+func (c Config) validate() error {
+	// every record Append allows has to fit in a segment
+	if largest := headerSize + c.MaxPayloadSize; largest > c.MaxSegmentSize {
+		return fmt.Errorf("MaxSegmentSize (%d) is too small for the largest record (%d)", c.MaxSegmentSize, largest)
+	}
+	// forgetting to set it would delete everything but the active segment
+	if c.MaxLogBytes <= 0 {
+		return fmt.Errorf("MaxLogBytes (%d) must be positive", c.MaxLogBytes)
+	}
+	return nil
+}
 
 type Segment struct {
 	baseOffset int
@@ -26,6 +44,7 @@ type Segment struct {
 
 type Log struct{
 	dir string
+	cfg Config
 	segments []*Segment
 }
 
@@ -102,13 +121,10 @@ func (l *Log) addSegment(baseOffset int) error {
 }
 
 // opens the log stored in dir, creating it if it doesn't exist, and recovers from any earlier crash
-func Open(dir string) (*Log, error) {
-	// every record Append allows has to fit in a segment
-	if 8 + MAX_PAYLOAD_SIZE > MAX_SEGMENT_SIZE {
-		return nil, fmt.Errorf("MAX_SEGMENT_SIZE (%d) is too small for the largest record (%d)", MAX_SEGMENT_SIZE, 8 + MAX_PAYLOAD_SIZE)
-	}
+func Open(dir string, cfg Config) (*Log, error) {
+	if err := cfg.validate(); err != nil { return nil, err }
 
-	l := &Log{dir: dir}
+	l := &Log{dir: dir, cfg: cfg}
 
 	if err := os.MkdirAll(l.segmentDir(), 0755); err != nil { return nil, err }
 	if err := os.MkdirAll(l.indexDir(), 0755); err != nil { return nil, err }
@@ -205,7 +221,7 @@ func scanSegment(segmentPath string) (bytePositions []int, validBytes int, size 
 			return nil, 0, 0, err
 		}
 		bytePositions = append(bytePositions, validBytes)
-		validBytes += 8 + len(data)
+		validBytes += headerSize + len(data)
 	}
 
 	return bytePositions, validBytes, size, nil
@@ -275,11 +291,17 @@ func readFullRecord(r io.Reader, buf []byte) error {
 	return err
 }
 
-// reads a segment record at byteOffset, checks and validates CRC, checks payload size, returns the data.
+// reads a segment record at byteOffset, checks and validates CRC, checks the length, returns the data.
 // returns errCorrupt if the record is invalid, any other error means the read itself failed
 func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
+	info, err := segmentFp.Stat()
+	if err != nil {
+		return nil, err
+	}
+	bytesLeft := info.Size() - int64(byteOffset)
+
 	// has its own cursor and uses ReadAt, so concurrent reads of the same file don't interfere
-	record := io.NewSectionReader(segmentFp, int64(byteOffset), int64(8 + MAX_PAYLOAD_SIZE))
+	record := io.NewSectionReader(segmentFp, int64(byteOffset), bytesLeft)
 
 	storedCrc := make([] byte, 4)
 	if err := readFullRecord(record, storedCrc); err != nil {
@@ -291,8 +313,10 @@ func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
 	}
 
 	n := binary.BigEndian.Uint32(length)
-	if n > uint32(MAX_PAYLOAD_SIZE) {
-		return nil, fmt.Errorf("%w: payload exceeds max size", errCorrupt)
+	// checked against the file and not MaxPayloadSize, since lowering that
+	// would make recovery truncate valid records that were written before
+	if int64(n) > bytesLeft - int64(headerSize) {
+		return nil, fmt.Errorf("%w: length runs past the end of the file", errCorrupt)
 	}
 
 	data := make([] byte, int(n))
@@ -316,7 +340,7 @@ func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
 func (l *Log) Append(b [] byte) (int, error) {
 	// get the length of the bytes to store as 4 byte length
 	n := len(b)
-	if n > MAX_PAYLOAD_SIZE {
+	if n > l.cfg.MaxPayloadSize {
 		return 0, errors.New("data exceeds maximum byte size")
 	}
 	length := make([] byte, 4)
@@ -338,7 +362,7 @@ func (l *Log) Append(b [] byte) (int, error) {
 	seg := l.activeSegment()
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
-	if len(frame) + seg.size > MAX_SEGMENT_SIZE {
+	if len(frame) + seg.size > l.cfg.MaxSegmentSize {
 		if err := seg.index.Sync(); err != nil { // rolling over so we fsync the previous index
 			return 0, err
 		}
@@ -346,6 +370,29 @@ func (l *Log) Append(b [] byte) (int, error) {
 			return 0, err
 		}
 		seg = l.activeSegment()
+		// delete oldest segments as long as the rest still puts us above / on the size limit
+		totalSize := 0
+		for _, seg := range l.segments { totalSize += seg.size }
+		for len(l.segments) > 1 && totalSize - l.segments[0].size >= l.cfg.MaxLogBytes {
+			firstLog := l.segments[0]
+			totalSize -= firstLog.size
+			l.segments = slices.Delete(l.segments, 0, 1)
+			firstLog.Close()
+			// remove index then log, since we can always rebuild idex
+			if err := os.Remove(firstLog.index.Name()); err != nil {
+				return 0, err
+			}
+			if err := os.Remove(firstLog.log.Name()); err != nil {
+				return 0, err
+			}
+			// fsync directories
+			if err := syncPath(l.indexDir()); err != nil {
+				return 0, err
+			}
+			if err := syncPath(l.segmentDir()); err != nil {
+				return 0, err
+			}
+		}
 	}
 
 	// write and sync each segment record
@@ -447,13 +494,13 @@ func (l *Log) Read(offset int) ([]byte, error) {
 		}
 
 		closestOffset++
-		pos += 8 + len(data)
+		pos += headerSize + len(data)
 	}
 }
 
 
 func main(){
-	l, err := Open(".")
+	l, err := Open(".", Config{MaxPayloadSize: 5, MaxSegmentSize: 13, MaxLogBytes: 1024})
 	if err != nil {
 		fmt.Println("error opening log:", err)
 		os.Exit(1)
