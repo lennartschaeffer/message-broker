@@ -11,14 +11,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // 4 byte crc + 4 byte length
 const headerSize int = 8
 
+// 4 byte offset + 4 byte position
+const indexEntrySize int = 8
+
 type Config struct {
 	MaxPayloadBytes int 
-	MaxSegmentBytes int 
+	MaxSegmentBytes int
 	MaxLogBytes int 
 }
 
@@ -38,6 +43,9 @@ type Segment struct {
 	baseOffset int
 	log *os.File
 	index *os.File
+	// memory mapped index. for the active segment it's preallocated and writable, so only the
+	// first cnt entries are real. never reslice it, Munmap needs the exact slice Mmap returned
+	indexMm []byte
 	size int // bytes in the log file, so also the position of the next record
 	cnt int // number of records in segment
 }
@@ -51,7 +59,34 @@ type Log struct{
 var errOffsetNotFound = errors.New("offset not found")
 
 func (s *Segment) Close() error {
-	return errors.Join(s.log.Close(), s.index.Close())
+	return errors.Join(s.unmapIndex(), s.log.Close(), s.index.Close())
+}
+
+func mmapIndex(index *os.File, size int, prot int) ([]byte, error) {
+	if size == 0 { return nil, nil } // mmap rejects a length of 0
+	return unix.Mmap(int(index.Fd()), 0, size, prot, unix.MAP_SHARED)
+}
+
+func (s *Segment) unmapIndex() error {
+	if s.indexMm == nil { return nil }
+	err := unix.Munmap(s.indexMm)
+	s.indexMm = nil
+	return err
+}
+
+// flushes the index, cuts off the unused preallocated space, and maps it again as read-only.
+// unmaps before truncating, since touching mapped pages past the end of the file crashes with SIGBUS
+func (s *Segment) seal() error {
+	if err := unix.Msync(s.indexMm, unix.MS_SYNC); err != nil { return err }
+	if err := s.unmapIndex(); err != nil { return err }
+
+	size := s.cnt * indexEntrySize
+	if err := s.index.Truncate(int64(size)); err != nil { return err }
+	if err := s.index.Sync(); err != nil { return err } // persists the new size
+
+	var err error
+	s.indexMm, err = mmapIndex(s.index, size, unix.PROT_READ)
+	return err
 }
 
 // closes every segment's files
@@ -85,8 +120,23 @@ func (l *Log) nextOffset() int {
 	return active.baseOffset + active.cnt
 }
 
+// maps a segment's index. a sealed index is mapped as it is, the active one still has to grow,
+// so its file is extended to the largest size it can reach
+func (l *Log) openIndexMm(index *os.File, active bool) ([]byte, error) {
+	info, err := index.Stat()
+	if err != nil { return nil, err }
+	size := int(info.Size())
+	if !active { return mmapIndex(index, size, unix.PROT_READ) }
+
+	// the smallest record is just a header, so this is the most entries a segment can have.
+	// max() in case MaxSegmentBytes was lowered since the index was written
+	size = max(size, l.cfg.MaxSegmentBytes / headerSize * indexEntrySize)
+	if err := index.Truncate(int64(size)); err != nil { return nil, err }
+	return mmapIndex(index, size, unix.PROT_READ | unix.PROT_WRITE)
+}
+
 // opens a segment's log and index, creating them if they don't exist, caller sets cnt.
-func (l *Log) openSegment(baseOffset int) (*Segment, error) {
+func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {
 	flags := os.O_RDWR | os.O_APPEND | os.O_CREATE
 	log, err := os.OpenFile(l.segmentPath(baseOffset), flags, 0644)
 	if err != nil {
@@ -97,17 +147,24 @@ func (l *Log) openSegment(baseOffset int) (*Segment, error) {
 		log.Close()
 		return nil, err
 	}
-	index, err := os.OpenFile(l.indexPath(baseOffset), flags, 0644)
+	index, err := os.OpenFile(l.indexPath(baseOffset), os.O_RDWR | os.O_CREATE, 0644)
 	if err != nil {
 		log.Close()
 		return nil, err
 	}
-	return &Segment{baseOffset: baseOffset, log: log, index: index, size: int(info.Size())}, nil
+	// index is read/written through memory mapping
+	indexMm, err := l.openIndexMm(index, active)
+	if err != nil {
+		log.Close()
+		index.Close()
+		return nil, fmt.Errorf("mmap index: %w", err)
+	}
+	return &Segment{baseOffset: baseOffset, log: log, index: index, size: int(info.Size()), indexMm: indexMm}, nil
 }
 
 // creates a new empty segment and makes it the active one
 func (l *Log) addSegment(baseOffset int) error {
-	seg, err := l.openSegment(baseOffset)
+	seg, err := l.openSegment(baseOffset, true)
 	if err != nil {
 		return err
 	}
@@ -180,7 +237,7 @@ func Open(dir string, cfg Config) (*Log, error) {
 
 	// all indexes are in place now, so the files can be opened
 	for i, baseOffset := range baseOffsets {
-		seg, err := l.openSegment(baseOffset)
+		seg, err := l.openSegment(baseOffset, i == last)
 		if err != nil {
 			l.Close()
 			return nil, err
@@ -363,7 +420,9 @@ func (l *Log) Append(b [] byte) (int, error) {
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
 	if len(frame) + seg.size > l.cfg.MaxSegmentBytes {
-		if err := seg.index.Sync(); err != nil { // rolling over so we fsync the previous index
+		// seal before adding the new segment: after a crash in between, this is still the last segment,
+		// so its index gets rebuilt. the other way round it could keep its preallocated zeros
+		if err := seg.seal(); err != nil {
 			return 0, err
 		}
 		if err := l.addSegment(offset); err != nil {
@@ -410,9 +469,8 @@ func (l *Log) Append(b [] byte) (int, error) {
 	binary.BigEndian.PutUint32(bytePosition, uint32(seg.size))
 	idxRecord := slices.Concat(offsetBytes, bytePosition)
 
-	if _, err := seg.index.Write(idxRecord); err != nil {
-		return 0, fmt.Errorf("error adding offset to index: %w", err)
-	}
+	// since the index is mmapped, we need to write to the mmap, not the file
+	copy(seg.indexMm[seg.cnt*indexEntrySize:], idxRecord)
 
 	seg.cnt++
 	seg.size += len(frame)
@@ -438,14 +496,9 @@ func (l *Log) Read(offset int) ([]byte, error) {
 		return nil, errOffsetNotFound
 	}
 
-	info, err := targetSegment.index.Stat()
-	if err != nil {
-		return nil, err
-	}
-	sz := info.Size()
-	if sz % 8 != 0 {
-		return nil, fmt.Errorf("invalid index %s: size is not a multiple of 8 bytes", targetSegment.index.Name())
-	}
+	// the active index is preallocated, so cnt says how many entries are real.
+	// a sealed index can have fewer than cnt if it's damaged, the scan below makes up for that
+	entries := min(targetSegment.cnt, len(targetSegment.indexMm) / indexEntrySize)
 
 	/**
 		binary search the index for the largest offset that is <= the target offset
@@ -456,17 +509,14 @@ func (l *Log) Read(offset int) ([]byte, error) {
 			if offset val at m * 8 > offset, move left
 	**/
 	lo := 0
-	hi := int(sz / 8)-1
+	hi := entries-1
 	closestOffset := -1 // we want the max offset that is closest to target offset
 	pos := 0 // byte position of closestOffset in the log file
 
 	for lo <= hi {
 		m := (lo + hi) / 2
 
-		idxRecord := make([]byte, 8)
-		if _, err := targetSegment.index.ReadAt(idxRecord, int64(m * 8)); err != nil {
-			return nil, err
-		}
+		idxRecord := targetSegment.indexMm[m*indexEntrySize : (m+1)*indexEntrySize]
 
 		offsetVal := int(binary.BigEndian.Uint32(idxRecord[:4]))
 		if offsetVal <= offset {

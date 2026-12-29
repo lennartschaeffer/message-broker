@@ -101,7 +101,8 @@ func checkLog(t *testing.T, l *Log, from, to int) {
 		if got := fileSize(t, l.segmentPath(seg.baseOffset)); got != seg.size {
 			t.Errorf("segment %d is %d bytes on disk, but size = %d", seg.baseOffset, got, seg.size)
 		}
-		if got := fileSize(t, l.indexPath(seg.baseOffset)); got != 8*seg.cnt {
+		// the active index is preallocated, so only sealed ones have an exact size
+		if got := fileSize(t, l.indexPath(seg.baseOffset)); seg != l.activeSegment() && got != indexEntrySize*seg.cnt {
 			t.Errorf("index %d is %d bytes on disk, but cnt = %d", seg.baseOffset, got, seg.cnt)
 		}
 	}
@@ -231,6 +232,41 @@ func TestAppendEmptyPayload(t *testing.T) {
 	if err != nil || len(got) != 0 {
 		t.Errorf("Read(0) = %q, %v, want an empty record", got, err)
 	}
+}
+
+// empty payloads give the most records a segment can have, which must fit in the preallocated index
+func TestFullIndex(t *testing.T) {
+	cfg := testConfig(noLimit)
+	cfg.MaxSegmentBytes = 10 * headerSize
+	l := mustOpenConfig(t, t.TempDir(), cfg)
+	for range 25 {
+		if _, err := l.Append(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := l.segments[0].cnt; got != 10 {
+		t.Errorf("first segment has %d records, want 10", got)
+	}
+	l = reopen(t, l)
+	for offset := range 25 {
+		if _, err := l.Read(offset); err != nil {
+			t.Errorf("Read(%d): %v", offset, err)
+		}
+	}
+}
+
+// a sealed index that lost all its entries gives an error, and doesn't break opening or closing
+func TestEmptySealedIndex(t *testing.T) {
+	l := mustOpen(t, t.TempDir(), noLimit)
+	appendRecords(t, l, 0, 2*recordsPerSegment)
+	mustClose(t, l)
+	must(t, os.Truncate(l.indexPath(0), 0))
+
+	l = mustOpen(t, l.dir, noLimit)
+	if _, err := l.Read(0); err == nil || errors.Is(err, errOffsetNotFound) {
+		t.Errorf("Read(0) error = %v, want an invalid index error", err)
+	}
+	mustClose(t, l)
 }
 
 func TestAppendRejectsOversizedPayload(t *testing.T) {
