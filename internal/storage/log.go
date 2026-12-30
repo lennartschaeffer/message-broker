@@ -183,8 +183,75 @@ func (l *Log) Append(b [] byte) (int, error) {
 	return offset, nil
 }
 
-// does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
-func (l *Log) appendRecord(b []byte) (int, error) {
+// delete oldest segments as long as the rest still puts us above / on the size limit
+func (l *Log) enforceRetention() (error) {
+	totalSize := 0
+	for _, seg := range l.segments { totalSize += seg.segmentLogBytes }
+	for len(l.segments) > 1 && totalSize - l.segments[0].segmentLogBytes >= l.cfg.MaxLogBytes {
+		firstLog := l.segments[0]
+		totalSize -= firstLog.segmentLogBytes
+		l.segments = slices.Delete(l.segments, 0, 1)
+		firstLog.Close()
+		if err := os.Remove(firstLog.index.Name()); err != nil {
+			return err
+		}
+		if err := os.Remove(firstLog.log.Name()); err != nil {
+			return err
+		}
+		// fsync directories
+		if err := syncPath(l.indexDir()); err != nil {
+			return err
+		}
+		if err := syncPath(l.segmentDir()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *Log) roll() (error) {
+	offset := l.nextOffset()
+	seg := l.activeSegment()
+	// seal before adding the new segment: after a crash in between, this is still the last segment,
+	// so its index gets rebuilt. the other way round it could keep its preallocated zeros
+	if err := seg.seal(); err != nil {
+		return err
+	}
+	if err := l.addSegment(offset); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (seg *Segment) append(frame []byte, indexIntervalBytes int) (error) {
+	// write and sync each segment record
+	if _, err := seg.log.Write(frame); err != nil {
+		return err
+	}
+	if err := seg.log.Sync(); err != nil {
+		return err
+	}
+
+	// sparse indexing, we only store a record in the index every IndexIntervalBytes (or if its the first one)
+	if seg.indexEntries == 0 || seg.segmentLogBytes - seg.lastIndexedPos >= indexIntervalBytes {
+		relativeOffsetBytes := make([] byte, 4)
+		bytePosition := make([] byte, 4)
+		relativeOffset := seg.segmentLogEntries // store the relative offset so that we need less bytes per record
+		binary.BigEndian.PutUint32(relativeOffsetBytes, uint32(relativeOffset))
+		binary.BigEndian.PutUint32(bytePosition, uint32(seg.segmentLogBytes))
+		idxRecord := slices.Concat(relativeOffsetBytes, bytePosition)
+
+		copy(seg.indexMm[seg.indexEntries*indexEntrySize:], idxRecord)
+		seg.indexEntries++
+		seg.lastIndexedPos = seg.segmentLogBytes
+	}
+
+	seg.segmentLogEntries++
+	seg.segmentLogBytes += len(frame)
+	return nil
+}
+
+func encodeRecord(b []byte) ([] byte) {
 	n := len(b)
 	length := make([] byte, 4)
 	binary.BigEndian.PutUint32(length, uint32(n))
@@ -197,83 +264,36 @@ func (l *Log) appendRecord(b []byte) (int, error) {
 	binary.BigEndian.PutUint32(checksumBytes, checksum)
 
 	// create frame in the shape [crc checksum] [length] [payload]
-	frame := slices.Concat(checksumBytes, length, payload)
+	return slices.Concat(checksumBytes, length, payload)
+}
 
+// does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
+func (l *Log) appendRecord(b []byte) (int, error) {
+
+	frame := encodeRecord(b)
 	offset := l.nextOffset()
 	seg := l.activeSegment()
 
 	// if this record will exceeds the max limit of the segment, make a new one and add it there
 	if len(frame) + seg.segmentLogBytes > l.cfg.MaxSegmentBytes {
-		// seal before adding the new segment: after a crash in between, this is still the last segment,
-		// so its index gets rebuilt. the other way round it could keep its preallocated zeros
-		if err := seg.seal(); err != nil {
+		if err := l.roll(); err != nil {
 			return 0, err
 		}
-		if err := l.addSegment(offset); err != nil {
+		if err := l.enforceRetention(); err != nil {
 			return 0, err
 		}
-		seg = l.activeSegment()
-		// delete oldest segments as long as the rest still puts us above / on the size limit
-		totalSize := 0
-		for _, seg := range l.segments { totalSize += seg.segmentLogBytes }
-		for len(l.segments) > 1 && totalSize - l.segments[0].segmentLogBytes >= l.cfg.MaxLogBytes {
-			firstLog := l.segments[0]
-			totalSize -= firstLog.segmentLogBytes
-			l.segments = slices.Delete(l.segments, 0, 1)
-			firstLog.Close()
-			// remove index then log, since we can always rebuild idex
-			if err := os.Remove(firstLog.index.Name()); err != nil {
-				return 0, err
-			}
-			if err := os.Remove(firstLog.log.Name()); err != nil {
-				return 0, err
-			}
-			// fsync directories
-			if err := syncPath(l.indexDir()); err != nil {
-				return 0, err
-			}
-			if err := syncPath(l.segmentDir()); err != nil {
-				return 0, err
-			}
-		}
+		seg = l.activeSegment() 
 	}
 
-	// write and sync each segment record
-	if _, err := seg.log.Write(frame); err != nil {
+	if err := seg.append(frame, l.cfg.IndexIntervalBytes); err != nil {
 		return 0, err
 	}
-	if err := seg.log.Sync(); err != nil {
-		return 0, err
-	}
-
-	// only store a record in the index every IndexIntervalBytes (or if its the first one)
-	if seg.indexEntries == 0 || seg.segmentLogBytes - seg.lastIndexedPos >= l.cfg.IndexIntervalBytes {
-		relativeOffsetBytes := make([] byte, 4)
-		bytePosition := make([] byte, 4)
-		relativeOffset := offset - seg.baseOffset // store the relative offset so that we need less bytes per record
-		binary.BigEndian.PutUint32(relativeOffsetBytes, uint32(relativeOffset))
-		binary.BigEndian.PutUint32(bytePosition, uint32(seg.segmentLogBytes))
-		idxRecord := slices.Concat(relativeOffsetBytes, bytePosition)
-
-		// since the index is mmapped, we need to write to the mmap, not the file
-		copy(seg.indexMm[seg.indexEntries*indexEntrySize:], idxRecord)
-		seg.indexEntries++
-		seg.lastIndexedPos = seg.segmentLogBytes
-	}
-
-	seg.segmentLogEntries++
-	seg.segmentLogBytes += len(frame)
 
 	return offset, nil
 }
 
-// returns the record at offset, or errOffsetNotFound if there is none.
-// any other error means the record should exist but couldn't be read
-func (l *Log) Read(offset int) ([]byte, error) {
-	if offset < 0 || offset >= l.nextOffset() {
-		return nil, errOffsetNotFound
-	}
 
+func (l *Log) findSegment(offset int) (*Segment, error) {
 	// the target segment will be the last segment where the base offset is <= offset
 	var targetSegment *Segment
 	for _, seg := range l.segments {
@@ -284,59 +304,20 @@ func (l *Log) Read(offset int) ([]byte, error) {
 	if targetSegment == nil {
 		return nil, errOffsetNotFound
 	}
+	return targetSegment, nil
+}
 
-	// the active index is preallocated, so only the first indexEntries are real
-	entries := targetSegment.indexEntries
-
-	// if sealing failed partway, the index may have been unmapped and not mapped again
-	if entries*indexEntrySize > len(targetSegment.indexMm) {
-		return nil, fmt.Errorf("index %s isn't mapped, reopen the log to rebuild it", targetSegment.index.Name())
+// returns the record at offset, or errOffsetNotFound if there is none.
+// any other error means the record should exist but couldn't be read
+func (l *Log) Read(offset int) ([]byte, error) {
+	if offset < 0 || offset >= l.nextOffset() {
+		return nil, errOffsetNotFound
 	}
 
-	/**
-		binary search the index for the largest offset that is <= the target offset
+	seg, err := l.findSegment(offset)
+	if err != nil { return nil, err }
 
-		while lo <= hi
-			calc m
-			if offset val at m * 8 <= offset, store this as the best so far and move right
-			if offset val at m * 8 > offset, move left
-	**/
-	lo := 0
-	hi := entries-1
-	closestOffset := -1 // we want the max offset that is closest to target offset (relative, like in the index)
-	pos := 0 // byte position of closestOffset in the log file
-	targetOffsetRelative := offset - targetSegment.baseOffset
+	relativeOffset := offset - seg.baseOffset
 
-	for lo <= hi {
-		m := (lo + hi) / 2
-		idxRecord := targetSegment.indexMm[m*indexEntrySize : (m+1)*indexEntrySize]
-		offsetVal := int(binary.BigEndian.Uint32(idxRecord[:4]))
-
-		if offsetVal <= targetOffsetRelative {
-			closestOffset = offsetVal
-			pos = int(binary.BigEndian.Uint32(idxRecord[4:]))
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
-	}
-
-	if closestOffset == -1 { //didnt find it in the index
-		return nil, fmt.Errorf("invalid index %s: no entry at or before offset %d", targetSegment.index.Name(), offset)
-	}
-
-	// go to the closest record in the log file, iterate until we reached the right offset
-	for {
-		data, err := readSegmentRecord(pos, targetSegment.log)
-		if err != nil {
-			return nil, err
-		}
-
-		if closestOffset == targetOffsetRelative {
-			return data, nil
-		}
-
-		closestOffset++
-		pos += headerSize + len(data)
-	}
+	return seg.read(relativeOffset)
 }

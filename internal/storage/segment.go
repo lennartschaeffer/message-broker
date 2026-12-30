@@ -41,6 +41,23 @@ func (s *Segment) seal() error {
 	return err
 }
 
+// returns the record at relativeOffset, which has to exist in this segment
+func (s *Segment) read(relativeOffset int) ([]byte, error) {
+	current, pos, err := s.lookup(relativeOffset)
+	if err != nil { return nil, err }
+
+	// go to the closest record in the log file, iterate until we reached the right offset
+	for {
+		data, err := readSegmentRecord(pos, s.log)
+		if err != nil { return nil, err }
+
+		if current == relativeOffset { return data, nil }
+
+		current++
+		pos += headerSize + len(data)
+	}
+}
+
 // opens a segment's log and index, creating them if they don't exist.
 // the caller sets segmentLogEntries, indexEntries and lastIndexedPos
 func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {

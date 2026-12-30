@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -35,6 +36,38 @@ func (l *Log) openIndexMm(index *os.File, active bool) ([]byte, error) {
 	size = max(size, (l.cfg.MaxSegmentBytes / l.cfg.IndexIntervalBytes + 1) * indexEntrySize)
 	if err := index.Truncate(int64(size)); err != nil { return nil, err }
 	return mmapIndex(index, size, unix.PROT_READ | unix.PROT_WRITE)
+}
+
+// binary searches the index for the last entry at or before relativeOffset.
+// the index is sparse, so the record itself may be further along in the log than the returned position
+func (s *Segment) lookup(relativeOffset int) (entryOffset int, pos int, err error) {
+	// if sealing failed partway, the index may have been unmapped and not mapped again
+	if s.indexEntries*indexEntrySize > len(s.indexMm) {
+		return 0, 0, fmt.Errorf("index %s isn't mapped, reopen the log to rebuild it", s.index.Name())
+	}
+
+	entryOffset = -1 // the best match so far
+	lo := 0
+	hi := s.indexEntries-1 // the active index is preallocated, so only the first indexEntries are real
+
+	for lo <= hi {
+		m := (lo + hi) / 2
+		idxRecord := s.indexMm[m*indexEntrySize : (m+1)*indexEntrySize]
+		offsetVal := int(binary.BigEndian.Uint32(idxRecord[:4]))
+
+		if offsetVal <= relativeOffset {
+			entryOffset = offsetVal
+			pos = int(binary.BigEndian.Uint32(idxRecord[4:]))
+			lo = m + 1
+		} else {
+			hi = m - 1
+		}
+	}
+
+	if entryOffset == -1 { //didnt find it in the index
+		return 0, 0, fmt.Errorf("invalid index %s: no entry at or before offset %d", s.index.Name(), s.baseOffset + relativeOffset)
+	}
+	return entryOffset, pos, nil
 }
 
 // writes the index to a temp file and renames it into place, so a crash never leaves a partial file at the real index path
