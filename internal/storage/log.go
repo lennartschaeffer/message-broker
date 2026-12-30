@@ -57,10 +57,10 @@ type Log struct{
 	closed bool
 }
 
-var errOffsetNotFound = errors.New("offset not found")
+var ErrOffsetNotFound = errors.New("offset not found")
 
 // the log can't be appended to until it's reopened, which runs recovery
-var errLogFailed = errors.New("log failed, reopen it to append again")
+var ErrLogFailed = errors.New("log failed, reopen it to append again")
 
 // closes every segment's files
 func (l *Log) Close() error {
@@ -179,7 +179,7 @@ func (l *Log) writeLoop() {
         }
         offset, err := l.appendRecord(req.frame) // changed to take a frame
         if err != nil {
-            l.failure = fmt.Errorf("%w: %w", errLogFailed, err)
+            l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
             err = l.failure
         }
         req.done <- result{offset, err}
@@ -294,7 +294,7 @@ func (l *Log) findSegment(offset int) (*Segment, error) {
 		}
 	}
 	if targetSegment == nil {
-		return nil, errOffsetNotFound
+		return nil, ErrOffsetNotFound
 	}
 	return targetSegment, nil
 }
@@ -306,7 +306,7 @@ func (l *Log) Read(offset int) ([]byte, error) {
 	defer l.segmentMu.RUnlock()
 
 	if offset < 0 || offset >= l.nextOffset() {
-		return nil, errOffsetNotFound
+		return nil, ErrOffsetNotFound
 	}
 
 	seg, err := l.findSegment(offset)

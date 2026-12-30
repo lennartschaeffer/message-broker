@@ -102,7 +102,7 @@ func checkLogFunc(t *testing.T, l *Log, from, to int, record func(offset int) []
 		}
 	}
 	for _, offset := range []int{-1, from - 1, to, to + 1} {
-		if _, err := l.Read(offset); !errors.Is(err, errOffsetNotFound) {
+		if _, err := l.Read(offset); !errors.Is(err, ErrOffsetNotFound) {
 			t.Errorf("Read(%d) error = %v, want errOffsetNotFound", offset, err)
 		}
 	}
@@ -289,7 +289,7 @@ func TestEmptySealedIndex(t *testing.T) {
 	must(t, os.Truncate(l.indexPath(0), 0))
 
 	l = mustOpen(t, l.dir, noLimit)
-	if _, err := l.Read(0); err == nil || errors.Is(err, errOffsetNotFound) {
+	if _, err := l.Read(0); err == nil || errors.Is(err, ErrOffsetNotFound) {
 		t.Errorf("Read(0) error = %v, want an invalid index error", err)
 	}
 	mustClose(t, l)
@@ -368,7 +368,7 @@ func TestConcurrentAppendsAndReads(t *testing.T) {
 
 						// a record has to be readable as soon as Append returns
 						got, err := l.Read(offset)
-						if limit != noLimit && errors.Is(err, errOffsetNotFound) {
+						if limit != noLimit && errors.Is(err, ErrOffsetNotFound) {
 							continue // the other writers already pushed it out
 						}
 						if err != nil || !bytes.Equal(got, want) {

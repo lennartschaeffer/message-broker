@@ -155,7 +155,7 @@ func TestRandomRecordsRetention(t *testing.T) {
 		t.Helper()
 		checkLogFunc(t, l, first, 500, randomRecord) // also checks that the deleted files are gone
 		for offset := range first {
-			if _, err := l.Read(offset); !errors.Is(err, errOffsetNotFound) {
+			if _, err := l.Read(offset); !errors.Is(err, ErrOffsetNotFound) {
 				t.Errorf("Read(%d) error = %v, want errOffsetNotFound", offset, err)
 			}
 		}

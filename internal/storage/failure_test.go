@@ -15,7 +15,7 @@ func checkAppendsRejected(t *testing.T, l *Log) {
 	path := l.segmentPath(l.activeSegment().baseOffset)
 	before := fileSize(t, path)
 	for range 3 {
-		if _, err := l.Append(payload(0)); !errors.Is(err, errLogFailed) {
+		if _, err := l.Append(payload(0)); !errors.Is(err, ErrLogFailed) {
 			t.Errorf("Append error = %v, want errLogFailed", err)
 		}
 	}
@@ -45,7 +45,7 @@ func TestFailedWrite(t *testing.T) {
 	readOnly, err := os.Open(writable.Name())
 	must(t, err)
 	seg.log = readOnly
-	if _, err := l.Append(payload(1)); !errors.Is(err, errLogFailed) {
+	if _, err := l.Append(payload(1)); !errors.Is(err, ErrLogFailed) {
 		t.Errorf("Append error = %v, want errLogFailed", err)
 	}
 
@@ -70,13 +70,13 @@ func TestFailedRollNewSegment(t *testing.T) {
 	// a directory in the new segment's place
 	blocker := l.segmentPath(n)
 	must(t, os.Mkdir(blocker, 0755))
-	if _, err := l.Append(payload(n)); !errors.Is(err, errLogFailed) {
+	if _, err := l.Append(payload(n)); !errors.Is(err, ErrLogFailed) {
 		t.Errorf("Append error = %v, want errLogFailed", err)
 	}
 	must(t, os.Remove(blocker))
 
 	// an empty record still fits in the old segment, so this one wouldn't try to roll again
-	if _, err := l.Append(nil); !errors.Is(err, errLogFailed) {
+	if _, err := l.Append(nil); !errors.Is(err, ErrLogFailed) {
 		t.Errorf("Append(nil) error = %v, want errLogFailed", err)
 	}
 	checkAppendsRejected(t, l)
@@ -96,7 +96,7 @@ func TestFailedRollLogSync(t *testing.T) {
 
 	// syncing a closed file fails
 	must(t, l.activeSegment().log.Close())
-	if _, err := l.Append(payload(n)); !errors.Is(err, errLogFailed) {
+	if _, err := l.Append(payload(n)); !errors.Is(err, ErrLogFailed) {
 		t.Errorf("Append error = %v, want errLogFailed", err)
 	}
 	if got := fileNames(t, l.segmentDir()); len(got) != 1 {
@@ -122,12 +122,12 @@ func TestFailedRollSeal(t *testing.T) {
 	must(t, err)
 	must(t, seg.index.Close())
 	seg.index = readOnly
-	if _, err := l.Append(payload(n)); !errors.Is(err, errLogFailed) {
+	if _, err := l.Append(payload(n)); !errors.Is(err, ErrLogFailed) {
 		t.Errorf("Append error = %v, want errLogFailed", err)
 	}
 
 	checkAppendsRejected(t, l)
-	if _, err := l.Read(0); err == nil || errors.Is(err, errOffsetNotFound) {
+	if _, err := l.Read(0); err == nil || errors.Is(err, ErrOffsetNotFound) {
 		t.Errorf("Read(0) error = %v, want an index error", err)
 	}
 
