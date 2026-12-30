@@ -39,7 +39,6 @@ func (l *Log) openIndexMm(index *os.File, active bool) ([]byte, error) {
 }
 
 // binary searches the index for the last entry at or before relativeOffset.
-// the index is sparse, so the record itself may be further along in the log than the returned position
 func (s *Segment) lookup(relativeOffset int) (entryOffset int, pos int, err error) {
 	// if sealing failed partway, the index may have been unmapped and not mapped again
 	if s.indexEntries*indexEntrySize > len(s.indexMm) {
@@ -70,13 +69,17 @@ func (s *Segment) lookup(relativeOffset int) (entryOffset int, pos int, err erro
 	return entryOffset, pos, nil
 }
 
+// sparse indexing, we only store a record in the index every IndexIntervalBytes (or if its the first one)
+func shouldIndex(pos int, lastIndexedPos int, intervalBytes int) bool {
+	return pos == 0 || pos - lastIndexedPos >= intervalBytes
+}
+
 // writes the index to a temp file and renames it into place, so a crash never leaves a partial file at the real index path
 // returns the number of index entries, and the position of the last indexed record
 func (l *Log) rebuildIndex(baseOffset int, bytePositions []int) (indexEntries int, lastIndexedPos int, err error) {
 	var records []byte
 	for i, bytePosition := range bytePositions {
-		// has to be the same rule as in Append, so a rebuilt index is identical to the original
-		if i == 0 || bytePosition - lastIndexedPos >= l.cfg.IndexIntervalBytes {
+		if shouldIndex(bytePosition, lastIndexedPos, l.cfg.IndexIntervalBytes) {
 			records = binary.BigEndian.AppendUint32(records, uint32(i)) // i is the relative offset
 			records = binary.BigEndian.AppendUint32(records, uint32(bytePosition))
 			lastIndexedPos = bytePosition

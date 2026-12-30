@@ -88,7 +88,32 @@ func Open(dir string, cfg Config) (*Log, error) {
 	if err := os.MkdirAll(l.segmentDir(), 0755); err != nil { return nil, err }
 	if err := os.MkdirAll(l.indexDir(), 0755); err != nil { return nil, err }
 
-	// sort segments by offset (works since theyre zero padded)
+	baseOffsets, err := l.listBaseOffsets()
+	if err != nil { return nil, err }
+
+	if len(baseOffsets) == 0 {
+		if err := l.addSegment(0); err != nil { return nil, err }
+		return l, nil
+	}
+
+	last := len(baseOffsets)-1
+	for _, baseOffset := range baseOffsets[:last] {
+		if err := l.repairSealedSegment(baseOffset); err != nil { return nil, err }
+	}
+	logEntries, indexEntries, lastIndexedPos, err := l.repairLastSegment(baseOffsets[last])
+	if err != nil { return nil, err }
+
+	// all indexes are in place now, so the files can be opened
+	if err := l.openSegments(baseOffsets, logEntries, indexEntries, lastIndexedPos); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// returns the base offset of every segment on disk, in ascending order
+func (l *Log) listBaseOffsets() ([]int, error) {
+	// ReadDir sorts by name, which is also sorted by offset since the names are zero padded
 	segmentEntries, err := os.ReadDir(l.segmentDir())
 	if err != nil { return nil, err }
 
@@ -105,62 +130,7 @@ func Open(dir string, cfg Config) (*Log, error) {
 		baseOffsets = append(baseOffsets, baseOffset)
 	}
 
-	if len(baseOffsets) == 0 {
-		if err := l.addSegment(0); err != nil { return nil, err }
-		return l, nil
-	}
-
-	last := len(baseOffsets)-1
-
-	// rebuild missing indexes. the last segment is skipped, its index is always rebuilt below
-	for _, baseOffset := range baseOffsets[:last] {
-		_, err := os.Stat(l.indexPath(baseOffset))
-		if err == nil { continue }
-		if !errors.Is(err, os.ErrNotExist) { return nil, err }
-
-		segmentPath := l.segmentPath(baseOffset)
-		bytePositions, validBytes, size, err := scanSegment(segmentPath)
-		if err != nil { return nil, err }
-		// only the last segment can have a torn write
-		if validBytes != size {
-			return nil, fmt.Errorf("%w in %s at byte %d", errCorrupt, segmentPath, validBytes)
-		}
-		if _, _, err := l.rebuildIndex(baseOffset, bytePositions); err != nil { return nil, err }
-	}
-
-	// check last segment for any corrupt data, and truncate it
-	lastPath := l.segmentPath(baseOffsets[last])
-	bytePositions, validBytes, size, err := scanSegment(lastPath)
-	if err != nil { return nil, err }
-	if validBytes != size {
-		if err := os.Truncate(lastPath, int64(validBytes)); err != nil { return nil, err }
-	}
-	// if the process was killed between write and sync, the scan may have read records that are only in the
-	// page cache. sync them (and the truncate) before anyone can read them.
-	if err := syncPath(lastPath); err != nil { return nil, err }
-	indexEntries, lastIndexedPos, err := l.rebuildIndex(baseOffsets[last], bytePositions)
-	if err != nil { return nil, err }
-
-	// all indexes are in place now, so the files can be opened
-	for i, baseOffset := range baseOffsets {
-		seg, err := l.openSegment(baseOffset, i == last)
-		if err != nil {
-			l.Close()
-			return nil, err
-		}
-		if i == last {
-			seg.segmentLogEntries = len(bytePositions)
-			seg.indexEntries = indexEntries
-			seg.lastIndexedPos = lastIndexedPos
-		} else {
-			seg.segmentLogEntries = baseOffsets[i+1] - baseOffset
-			// a sealed index has no preallocated space, so its size says how many entries it has
-			seg.indexEntries = len(seg.indexMm) / indexEntrySize
-		}
-		l.segments = append(l.segments, seg)
-	}
-
-	return l, nil
+	return baseOffsets, nil
 }
 
 // adds a record to the end of the log and returns its offset.
@@ -192,6 +162,7 @@ func (l *Log) enforceRetention() (error) {
 		totalSize -= firstLog.segmentLogBytes
 		l.segments = slices.Delete(l.segments, 0, 1)
 		firstLog.Close()
+		// remove index then log, since we can always rebuild the index
 		if err := os.Remove(firstLog.index.Name()); err != nil {
 			return err
 		}
@@ -232,8 +203,7 @@ func (seg *Segment) append(frame []byte, indexIntervalBytes int) (error) {
 		return err
 	}
 
-	// sparse indexing, we only store a record in the index every IndexIntervalBytes (or if its the first one)
-	if seg.indexEntries == 0 || seg.segmentLogBytes - seg.lastIndexedPos >= indexIntervalBytes {
+	if shouldIndex(seg.segmentLogBytes, seg.lastIndexedPos, indexIntervalBytes) {
 		relativeOffsetBytes := make([] byte, 4)
 		bytePosition := make([] byte, 4)
 		relativeOffset := seg.segmentLogEntries // store the relative offset so that we need less bytes per record

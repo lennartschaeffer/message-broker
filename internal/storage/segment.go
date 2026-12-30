@@ -86,6 +86,27 @@ func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {
 	return &Segment{baseOffset: baseOffset, log: log, index: index, segmentLogBytes: int(info.Size()), indexMm: indexMm}, nil
 }
 
+// opens all segments, with the last one as the active one. the other arguments describe that last segment.
+// if it fails, the caller has to close the segments that were already opened
+func (l *Log) openSegments(baseOffsets []int, logEntries int, indexEntries int, lastIndexedPos int) error {
+	last := len(baseOffsets)-1
+	for i, baseOffset := range baseOffsets {
+		seg, err := l.openSegment(baseOffset, i == last)
+		if err != nil { return err }
+		if i == last {
+			seg.segmentLogEntries = logEntries
+			seg.indexEntries = indexEntries
+			seg.lastIndexedPos = lastIndexedPos
+		} else {
+			seg.segmentLogEntries = baseOffsets[i+1] - baseOffset
+			// a sealed index has no preallocated space, so its size says how many entries it has
+			seg.indexEntries = len(seg.indexMm) / indexEntrySize
+		}
+		l.segments = append(l.segments, seg)
+	}
+	return nil
+}
+
 // creates a new empty segment and makes it the active one
 func (l *Log) addSegment(baseOffset int) error {
 	seg, err := l.openSegment(baseOffset, true)
