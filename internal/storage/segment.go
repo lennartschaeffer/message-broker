@@ -1,0 +1,85 @@
+package storage
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+type Segment struct {
+	baseOffset int
+	log *os.File
+	index *os.File
+	indexMm []byte
+	lastIndexedPos int // position in the log of the last indexed record, only used while the segment is active
+	indexEntries int // number of real entries in the index, the rest of an active index is preallocated zeros
+	segmentLogBytes int // bytes in the log file, so also the position of the next record
+	segmentLogEntries int // number of records in segment
+}
+
+func (s *Segment) Close() error {
+	return errors.Join(s.unmapIndex(), s.log.Close(), s.index.Close())
+}
+
+// flushes the log and index, cuts off the index's unused preallocated space, and maps it again as read-only.
+// unmaps before truncating, since touching mapped pages past the end of the file crashes with SIGBUS
+func (s *Segment) seal() error {
+	// recovery only repairs the last segment, so all records have to be on disk before a new one is added
+	if err := s.log.Sync(); err != nil { return err }
+
+	if err := unix.Msync(s.indexMm, unix.MS_SYNC); err != nil { return err }
+	if err := s.unmapIndex(); err != nil { return err }
+
+	indexSize := s.indexEntries * indexEntrySize
+	if err := s.index.Truncate(int64(indexSize)); err != nil { return err }
+	if err := s.index.Sync(); err != nil { return err } // persists the new size
+
+	var err error
+	s.indexMm, err = mmapIndex(s.index, indexSize, unix.PROT_READ)
+	return err
+}
+
+// opens a segment's log and index, creating them if they don't exist.
+// the caller sets segmentLogEntries, indexEntries and lastIndexedPos
+func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {
+	flags := os.O_RDWR | os.O_APPEND | os.O_CREATE
+	log, err := os.OpenFile(l.segmentPath(baseOffset), flags, 0644)
+	if err != nil {
+		return nil, err
+	}
+	info, err := log.Stat()
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	index, err := os.OpenFile(l.indexPath(baseOffset), os.O_RDWR | os.O_CREATE, 0644)
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	// index is read/written through memory mapping
+	indexMm, err := l.openIndexMm(index, active)
+	if err != nil {
+		log.Close()
+		index.Close()
+		return nil, fmt.Errorf("mmap index: %w", err)
+	}
+	return &Segment{baseOffset: baseOffset, log: log, index: index, segmentLogBytes: int(info.Size()), indexMm: indexMm}, nil
+}
+
+// creates a new empty segment and makes it the active one
+func (l *Log) addSegment(baseOffset int) error {
+	seg, err := l.openSegment(baseOffset, true)
+	if err != nil {
+		return err
+	}
+	// the file was just created, so persist its name too
+	if err := syncPath(l.segmentDir()); err != nil {
+		seg.Close()
+		return err
+	}
+	l.segments = append(l.segments, seg)
+	return nil
+}

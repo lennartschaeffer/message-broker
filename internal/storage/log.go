@@ -1,25 +1,17 @@
-package main
+// Package storage implements a crash-safe, append-only log split into segments
+package storage
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
-
-// 4 byte crc + 4 byte length
-const headerSize int = 8
-
-// 4 byte offset + 4 byte position
-const indexEntrySize int = 8
 
 type Config struct {
 	MaxPayloadBytes int
@@ -44,17 +36,6 @@ func (c Config) validate() error {
 	return nil
 }
 
-type Segment struct {
-	baseOffset int
-	log *os.File
-	index *os.File
-	indexMm []byte 
-	lastIndexedPos int // position in the log of the last indexed record, only used while the segment is active
-	indexEntries int // number of real entries in the index, the rest of an active index is preallocated zeros
-	segmentLogBytes int // bytes in the log file, so also the position of the next record
-	segmentLogEntries int // number of records in segment
-}
-
 type Log struct{
 	dir string
 	cfg Config
@@ -66,40 +47,6 @@ var errOffsetNotFound = errors.New("offset not found")
 
 // the log can't be appended to until it's reopened, which runs recovery
 var errLogFailed = errors.New("log failed, reopen it to append again")
-
-func (s *Segment) Close() error {
-	return errors.Join(s.unmapIndex(), s.log.Close(), s.index.Close())
-}
-
-func mmapIndex(index *os.File, size int, prot int) ([]byte, error) {
-	if size == 0 { return nil, nil } // mmap rejects a length of 0
-	return unix.Mmap(int(index.Fd()), 0, size, prot, unix.MAP_SHARED)
-}
-
-func (s *Segment) unmapIndex() error {
-	if s.indexMm == nil { return nil }
-	err := unix.Munmap(s.indexMm)
-	s.indexMm = nil
-	return err
-}
-
-// flushes the log and index, cuts off the index's unused preallocated space, and maps it again as read-only.
-// unmaps before truncating, since touching mapped pages past the end of the file crashes with SIGBUS
-func (s *Segment) seal() error {
-	// recovery only repairs the last segment, so all records have to be on disk before a new one is added
-	if err := s.log.Sync(); err != nil { return err }
-
-	if err := unix.Msync(s.indexMm, unix.MS_SYNC); err != nil { return err }
-	if err := s.unmapIndex(); err != nil { return err }
-
-	indexSize := s.indexEntries * indexEntrySize
-	if err := s.index.Truncate(int64(indexSize)); err != nil { return err }
-	if err := s.index.Sync(); err != nil { return err } // persists the new size
-
-	var err error
-	s.indexMm, err = mmapIndex(s.index, indexSize, unix.PROT_READ)
-	return err
-}
 
 // closes every segment's files
 func (l *Log) Close() error {
@@ -130,64 +77,6 @@ func (l *Log) activeSegment() *Segment {
 func (l *Log) nextOffset() int {
 	active := l.activeSegment()
 	return active.baseOffset + active.segmentLogEntries
-}
-
-// maps a segment's index. a sealed index is mapped as it is, the active one still has to grow,
-// so its file is extended to the largest size it can reach
-func (l *Log) openIndexMm(index *os.File, active bool) ([]byte, error) {
-	info, err := index.Stat()
-	if err != nil { return nil, err }
-	size := int(info.Size())
-	if !active { return mmapIndex(index, size, unix.PROT_READ) }
-
-	// entries are at least IndexIntervalBytes apart, plus one for the first record, so this is the most a segment can have.
-	// max() in case MaxSegmentBytes was lowered since the index was written
-	size = max(size, (l.cfg.MaxSegmentBytes / l.cfg.IndexIntervalBytes + 1) * indexEntrySize)
-	if err := index.Truncate(int64(size)); err != nil { return nil, err }
-	return mmapIndex(index, size, unix.PROT_READ | unix.PROT_WRITE)
-}
-
-// opens a segment's log and index, creating them if they don't exist.
-// the caller sets segmentLogEntries, indexEntries and lastIndexedPos
-func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {
-	flags := os.O_RDWR | os.O_APPEND | os.O_CREATE
-	log, err := os.OpenFile(l.segmentPath(baseOffset), flags, 0644)
-	if err != nil {
-		return nil, err
-	}
-	info, err := log.Stat()
-	if err != nil {
-		log.Close()
-		return nil, err
-	}
-	index, err := os.OpenFile(l.indexPath(baseOffset), os.O_RDWR | os.O_CREATE, 0644)
-	if err != nil {
-		log.Close()
-		return nil, err
-	}
-	// index is read/written through memory mapping
-	indexMm, err := l.openIndexMm(index, active)
-	if err != nil {
-		log.Close()
-		index.Close()
-		return nil, fmt.Errorf("mmap index: %w", err)
-	}
-	return &Segment{baseOffset: baseOffset, log: log, index: index, segmentLogBytes: int(info.Size()), indexMm: indexMm}, nil
-}
-
-// creates a new empty segment and makes it the active one
-func (l *Log) addSegment(baseOffset int) error {
-	seg, err := l.openSegment(baseOffset, true)
-	if err != nil {
-		return err
-	}
-	// the file was just created, so persist its name too
-	if err := syncPath(l.segmentDir()); err != nil {
-		seg.Close()
-		return err
-	}
-	l.segments = append(l.segments, seg)
-	return nil
 }
 
 // opens the log stored in dir, creating it if it doesn't exist, and recovers from any earlier crash
@@ -272,151 +161,6 @@ func Open(dir string, cfg Config) (*Log, error) {
 	}
 
 	return l, nil
-}
-
-// reads records from the start of a segment until the end or the first corrupt record.
-// an I/O error is returned instead, so callers never truncate because of a failed read.
-// returns the byte position of each valid record, where the valid data ends, and the file size
-func scanSegment(segmentPath string) (bytePositions []int, validBytes int, size int, err error) {
-	segmentFp, err := os.Open(segmentPath)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	defer segmentFp.Close()
-
-	info, err := segmentFp.Stat()
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	size = int(info.Size())
-
-	for validBytes < size {
-		data, err := readSegmentRecord(validBytes, segmentFp)
-		if errors.Is(err, errCorrupt) {
-			break
-		}
-		if err != nil { // the read failed, which says nothing about whether the data is valid
-			return nil, 0, 0, err
-		}
-		bytePositions = append(bytePositions, validBytes)
-		validBytes += headerSize + len(data)
-	}
-
-	return bytePositions, validBytes, size, nil
-}
-
-// writes the index to a temp file and renames it into place, so a crash never leaves a partial file at the real index path
-// returns the number of index entries, and the position of the last indexed record
-func (l *Log) rebuildIndex(baseOffset int, bytePositions []int) (indexEntries int, lastIndexedPos int, err error) {
-	var records []byte
-	for i, bytePosition := range bytePositions {
-		// has to be the same rule as in Append, so a rebuilt index is identical to the original
-		if i == 0 || bytePosition - lastIndexedPos >= l.cfg.IndexIntervalBytes {
-			records = binary.BigEndian.AppendUint32(records, uint32(i)) // i is the relative offset
-			records = binary.BigEndian.AppendUint32(records, uint32(bytePosition))
-			lastIndexedPos = bytePosition
-			indexEntries++
-		}
-	}
-
-	// fixed name, so a temp file left by a crash gets overwritten by the next rebuild
-	indexPath := l.indexPath(baseOffset)
-	tmpPath := indexPath + ".tmp"
-	if err := writeAndSync(tmpPath, records); err != nil {
-		os.Remove(tmpPath)
-		return 0,0,err
-	}
-	if err := os.Rename(tmpPath, indexPath); err != nil {
-		os.Remove(tmpPath)
-		return 0,0,err
-	}
-
-	// the rename itself is only durable once the directory is synced
-	return indexEntries, lastIndexedPos, syncPath(l.indexDir())
-}
-
-func writeAndSync(path string, data []byte) error {
-	fp, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer fp.Close()
-
-	if _, err := fp.Write(data); err != nil {
-		return err
-	}
-	if err := fp.Sync(); err != nil {
-		return err
-	}
-	return fp.Close()
-}
-
-// fsyncs an existing file or directory
-func syncPath(path string) error {
-	fd, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer fd.Close()
-	return fd.Sync()
-}
-
-// the bytes were read fine but aren't a valid record (torn write, bad length, bad CRC).
-// kept separate from I/O errors, since recovery truncates on this and must never truncate on those
-var errCorrupt = errors.New("corrupt record")
-
-// like io.ReadFull, but running out of file is errCorrupt. real I/O errors are returned as-is
-func readFullRecord(r io.Reader, buf []byte) error {
-	_, err := io.ReadFull(r, buf)
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return fmt.Errorf("%w: record is cut short", errCorrupt)
-	}
-	return err
-}
-
-// reads a segment record at byteOffset, checks and validates CRC, checks the length, returns the data.
-// returns errCorrupt if the record is invalid, any other error means the read itself failed
-func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
-	info, err := segmentFp.Stat()
-	if err != nil {
-		return nil, err
-	}
-	bytesLeft := info.Size() - int64(byteOffset)
-
-	// has its own cursor and uses ReadAt, so concurrent reads of the same file don't interfere
-	record := io.NewSectionReader(segmentFp, int64(byteOffset), bytesLeft)
-
-	storedCrc := make([] byte, 4)
-	if err := readFullRecord(record, storedCrc); err != nil {
-		return nil, err
-	}
-	length := make([] byte, 4)
-	if err := readFullRecord(record, length); err != nil {
-		return nil, err
-	}
-
-	n := binary.BigEndian.Uint32(length)
-	// checked against the file and not MaxPayloadBytes, since lowering that
-	// would make recovery truncate valid records that were written before
-	if int64(n) > bytesLeft - int64(headerSize) {
-		return nil, fmt.Errorf("%w: length runs past the end of the file", errCorrupt)
-	}
-
-	data := make([] byte, int(n))
-	if err := readFullRecord(record, data); err != nil {
-		return nil, err
-	}
-
-	combined := slices.Concat(length, data)
-	checksum := crc32.ChecksumIEEE(combined)
-	recomputedCrc := make([] byte, 4)
-	binary.BigEndian.PutUint32(recomputedCrc, checksum)
-
-	if !slices.Equal(storedCrc, recomputedCrc) {
-		return nil, fmt.Errorf("%w: recomputed crc does not match", errCorrupt)
-	}
-
-	return data, nil
 }
 
 // adds a record to the end of the log and returns its offset.
@@ -504,7 +248,7 @@ func (l *Log) appendRecord(b []byte) (int, error) {
 
 	// only store a record in the index every IndexIntervalBytes (or if its the first one)
 	if seg.indexEntries == 0 || seg.segmentLogBytes - seg.lastIndexedPos >= l.cfg.IndexIntervalBytes {
-		relativeOffsetBytes := make([] byte, 4) 
+		relativeOffsetBytes := make([] byte, 4)
 		bytePosition := make([] byte, 4)
 		relativeOffset := offset - seg.baseOffset // store the relative offset so that we need less bytes per record
 		binary.BigEndian.PutUint32(relativeOffsetBytes, uint32(relativeOffset))
@@ -595,9 +339,4 @@ func (l *Log) Read(offset int) ([]byte, error) {
 		closestOffset++
 		pos += headerSize + len(data)
 	}
-}
-
-
-func main(){
-	
 }
