@@ -87,6 +87,28 @@ func TestFailedRollNewSegment(t *testing.T) {
 	checkLog(t, l, 0, 2*n)
 }
 
+// recovery only repairs the last segment, so if the old segment's records can't be synced,
+// the roll has to stop before adding a new one
+func TestFailedRollLogSync(t *testing.T) {
+	l := mustOpen(t, t.TempDir(), noLimit)
+	n := recordsPerSegment
+	appendRecords(t, l, 0, n)
+
+	// syncing a closed file fails
+	must(t, l.activeSegment().log.Close())
+	if _, err := l.Append(payload(n)); !errors.Is(err, errLogFailed) {
+		t.Errorf("Append error = %v, want errLogFailed", err)
+	}
+	if got := fileNames(t, l.segmentDir()); len(got) != 1 {
+		t.Errorf("segment files = %v, want only the old segment", got)
+	}
+
+	l.Close() // reports that the log file is already closed
+	l = mustOpenConfig(t, l.dir, l.cfg)
+	appendRecords(t, l, n, 2*n)
+	checkLog(t, l, 0, 2*n)
+}
+
 // sealing fails after the index was unmapped. reads can't use the index anymore,
 // so they have to return an error instead of panicking
 func TestFailedRollSeal(t *testing.T) {

@@ -83,9 +83,12 @@ func (s *Segment) unmapIndex() error {
 	return err
 }
 
-// flushes the index, cuts off the unused preallocated space, and maps it again as read-only.
+// flushes the log and index, cuts off the index's unused preallocated space, and maps it again as read-only.
 // unmaps before truncating, since touching mapped pages past the end of the file crashes with SIGBUS
 func (s *Segment) seal() error {
+	// recovery only repairs the last segment, so all records have to be on disk before a new one is added
+	if err := s.log.Sync(); err != nil { return err }
+
 	if err := unix.Msync(s.indexMm, unix.MS_SYNC); err != nil { return err }
 	if err := s.unmapIndex(); err != nil { return err }
 
