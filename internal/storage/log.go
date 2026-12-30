@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type Config struct {
@@ -34,11 +35,26 @@ func (c Config) validate() error {
 	return nil
 }
 
+type appendReq struct{
+	frame []byte
+	done chan result
+}
+
+type result struct{
+	offset int
+	err error
+}
+
 type Log struct{
 	dir string
 	cfg Config
 	segments []*Segment
 	failure error // set by the first failed append, after which all appends are rejected
+	writerDone chan struct{}
+	appendRequests chan appendReq
+	mu sync.RWMutex
+	segmentMu sync.RWMutex
+	closed bool
 }
 
 var errOffsetNotFound = errors.New("offset not found")
@@ -48,6 +64,20 @@ var errLogFailed = errors.New("log failed, reopen it to append again")
 
 // closes every segment's files
 func (l *Log) Close() error {
+	l.mu.Lock()
+	if l.closed { l.mu.Unlock(); return nil }
+	l.closed = true
+	close(l.appendRequests)
+	l.mu.Unlock()
+	<-l.writerDone
+
+	l.segmentMu.Lock()
+	res := l.closeSegments()
+	l.segmentMu.Unlock()
+	return res
+}
+
+func (l *Log) closeSegments() error {
 	var errs []error
 	for _, seg := range l.segments {
 		errs = append(errs, seg.Close())
@@ -81,7 +111,12 @@ func (l *Log) nextOffset() int {
 func Open(dir string, cfg Config) (*Log, error) {
 	if err := cfg.validate(); err != nil { return nil, err }
 
-	l := &Log{dir: dir, cfg: cfg}
+	l := &Log{
+		dir: dir,
+		cfg: cfg,
+		writerDone: make(chan struct{}),
+		appendRequests: make(chan appendReq),
+	}
 
 	if err := os.MkdirAll(l.segmentDir(), 0755); err != nil { return nil, err }
 	if err := os.MkdirAll(l.indexDir(), 0755); err != nil { return nil, err }
@@ -91,6 +126,7 @@ func Open(dir string, cfg Config) (*Log, error) {
 
 	if len(baseOffsets) == 0 {
 		if err := l.addSegment(0); err != nil { return nil, err }
+		go l.writeLoop()
 		return l, nil
 	}
 
@@ -103,9 +139,12 @@ func Open(dir string, cfg Config) (*Log, error) {
 
 	// all indexes are in place now, so the files can be opened
 	if err := l.openSegments(baseOffsets, logEntries, indexEntries, lastIndexedPos); err != nil {
-		l.Close()
+		l.closeSegments()
 		return nil, err
 	}
+
+	go l.writeLoop()
+
 	return l, nil
 }
 
@@ -131,24 +170,78 @@ func (l *Log) listBaseOffsets() ([]int, error) {
 	return baseOffsets, nil
 }
 
+func (l *Log) writeLoop() {
+	defer close(l.writerDone) // tells Close we're finished
+    for req := range l.appendRequests {
+        if l.failure != nil {
+            req.done <- result{err: l.failure}
+            continue
+        }
+        offset, err := l.appendRecord(req.frame) // changed to take a frame
+        if err != nil {
+            l.failure = fmt.Errorf("%w: %w", errLogFailed, err)
+            err = l.failure
+        }
+        req.done <- result{offset, err}
+    }
+}
+
 // adds a record to the end of the log and returns its offset.
 // if that fails partway, the files may not match what's in memory anymore, so this and all later
 // appends return errLogFailed until the log is reopened. the failed step is never retried: after a
 // failed fsync the kernel may have dropped the unwritten data, so a second fsync could wrongly succeed
 func (l *Log) Append(b [] byte) (int, error) {
-	if l.failure != nil {
-		return 0, l.failure
-	}
 	// checked before anything is touched, so this doesn't fail the log
 	if len(b) > l.cfg.MaxPayloadBytes {
 		return 0, errors.New("data exceeds maximum byte size")
 	}
-	offset, err := l.appendRecord(b)
-	if err != nil {
-		l.failure = fmt.Errorf("%w: %w", errLogFailed, err)
-		return 0, l.failure
+
+	l.mu.RLock()
+	if l.closed {
+		l.mu.RUnlock()
+		return 0, errors.New("append channel closed")
 	}
+	doneCh := make(chan result, 1)
+	req := appendReq{frame: encodeRecord(b), done: doneCh}
+	l.appendRequests <- req
+	l.mu.RUnlock()
+	res := <- req.done
+
+	return res.offset, res.err
+}
+
+// does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
+func (l *Log) appendRecord(frame []byte) (int, error) {
+	offset := l.nextOffset()
+	seg := l.activeSegment()
+
+	// if this record will exceeds the max limit of the segment, make a new one and add it there
+	if len(frame) + seg.segmentLogBytes > l.cfg.MaxSegmentBytes {
+		if err := l.rollAndRetain(); err != nil {
+			return 0, err
+		}
+		seg = l.activeSegment()
+	}
+
+	// the slow part, done without the lock so reads aren't blocked by the fsync
+	if err := seg.write(frame); err != nil {
+		return 0, err
+	}
+
+	l.segmentMu.Lock()
+	seg.commit(len(frame), l.cfg.IndexIntervalBytes)
+	l.segmentMu.Unlock()
+
 	return offset, nil
+}
+
+func (l *Log) rollAndRetain() error {
+	l.segmentMu.Lock()
+	defer l.segmentMu.Unlock()
+	if err := l.roll(); err != nil {
+		return err
+	}
+	return l.enforceRetention()
 }
 
 // delete oldest segments as long as the rest still puts us above / on the size limit
@@ -192,32 +285,6 @@ func (l *Log) roll() (error) {
 	return nil
 }
 
-// does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
-func (l *Log) appendRecord(b []byte) (int, error) {
-
-	frame := encodeRecord(b)
-	offset := l.nextOffset()
-	seg := l.activeSegment()
-
-	// if this record will exceeds the max limit of the segment, make a new one and add it there
-	if len(frame) + seg.segmentLogBytes > l.cfg.MaxSegmentBytes {
-		if err := l.roll(); err != nil {
-			return 0, err
-		}
-		if err := l.enforceRetention(); err != nil {
-			return 0, err
-		}
-		seg = l.activeSegment() 
-	}
-
-	if err := seg.append(frame, l.cfg.IndexIntervalBytes); err != nil {
-		return 0, err
-	}
-
-	return offset, nil
-}
-
-
 func (l *Log) findSegment(offset int) (*Segment, error) {
 	// the target segment will be the last segment where the base offset is <= offset
 	var targetSegment *Segment
@@ -235,6 +302,9 @@ func (l *Log) findSegment(offset int) (*Segment, error) {
 // returns the record at offset, or errOffsetNotFound if there is none.
 // any other error means the record should exist but couldn't be read
 func (l *Log) Read(offset int) ([]byte, error) {
+	l.segmentMu.RLock()
+	defer l.segmentMu.RUnlock()
+
 	if offset < 0 || offset >= l.nextOffset() {
 		return nil, errOffsetNotFound
 	}

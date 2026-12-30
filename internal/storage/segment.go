@@ -43,15 +43,18 @@ func (s *Segment) seal() error {
 	return err
 }
 
-func (seg *Segment) append(frame []byte, indexIntervalBytes int) (error) {
-	// write and sync each segment record
+// writes a record to the end of the log file and syncs it. readers can't see it until commit is called,
+// so this doesn't need the segment lock
+func (seg *Segment) write(frame []byte) error {
 	if _, err := seg.log.Write(frame); err != nil {
 		return err
 	}
-	if err := seg.log.Sync(); err != nil {
-		return err
-	}
+	return seg.log.Sync()
+}
 
+// makes the record that was just written visible to readers, by updating the index and counters.
+// the caller has to hold the segment lock
+func (seg *Segment) commit(frameBytes int, indexIntervalBytes int) {
 	if shouldIndex(seg.segmentLogBytes, seg.lastIndexedPos, indexIntervalBytes) {
 		relativeOffsetBytes := make([] byte, 4)
 		bytePosition := make([] byte, 4)
@@ -66,8 +69,7 @@ func (seg *Segment) append(frame []byte, indexIntervalBytes int) (error) {
 	}
 
 	seg.segmentLogEntries++
-	seg.segmentLogBytes += len(frame)
-	return nil
+	seg.segmentLogBytes += frameBytes
 }
 
 // returns the record at relativeOffset, which has to exist in this segment
