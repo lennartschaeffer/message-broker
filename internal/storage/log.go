@@ -19,6 +19,9 @@ type Config struct {
 	IndexIntervalBytes int // minimum distance in the log between two indexed records
 }
 
+	
+const MaxBatchBytes = 1024
+
 func (c Config) validate() error {
 	// every record Append allows has to fit in a segment
 	if largest := headerSize + c.MaxPayloadBytes; largest > c.MaxSegmentBytes {
@@ -172,18 +175,45 @@ func (l *Log) listBaseOffsets() ([]int, error) {
 
 func (l *Log) writeLoop() {
 	defer close(l.writerDone) // tells Close we're finished
+
     for req := range l.appendRequests {
-        if l.failure != nil {
-            req.done <- result{err: l.failure}
-            continue
-        }
-        offset, err := l.appendRecord(req.frame) // changed to take a frame
-        if err != nil {
-            l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
-            err = l.failure
-        }
-        req.done <- result{offset, err}
+		batchedRequests := l.batch(req)
+		for _, br := range batchedRequests {
+			if l.failure != nil {
+            	br.done <- result{err: l.failure}
+            	continue
+			}
+			offset, err := l.appendRecord(br.frame) // changed to take a frame
+			if err != nil {
+				l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
+				err = l.failure
+			}
+			br.done <- result{offset, err}
+		}
     }
+}
+
+func (l *Log) batch(rq appendReq) ([]appendReq) {
+	totalBytes := len(rq.frame)
+	var requests []appendReq
+	requests = append(requests, rq)
+
+	for totalBytes < MaxBatchBytes {
+		select {
+			case newReq,ok := <- l.appendRequests: {
+				if !ok {
+					return requests
+				}
+				requests = append(requests, newReq)
+				totalBytes += len(newReq.frame)
+			}
+			default: {
+				return requests
+			}
+		}
+	}
+
+	return requests
 }
 
 // adds a record to the end of the log and returns its offset.
