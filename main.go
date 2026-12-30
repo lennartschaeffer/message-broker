@@ -599,32 +599,5 @@ func (l *Log) Read(offset int) ([]byte, error) {
 
 
 func main(){
-	l, err := Open(".", Config{MaxPayloadBytes: 5, MaxSegmentBytes: 13, MaxLogBytes: 1024, IndexIntervalBytes: 4000})
-	if err != nil {
-		fmt.Println("error opening log:", err)
-		os.Exit(1)
-	}
-	defer l.Close()
-
-	// strs := []string{"test1", "test2", "test3"}
-	// strs := []string{"test4", "test5", "test6"}
-	// strs := []string{"test7", "test8", "test9"}
-
-	// for i := range strs {
-	// 	offset, err := l.Append([]byte(strs[i]))
-	// 	if err != nil {
-	// 		fmt.Println("err ", err)
-	// 	} else {
-	// 		fmt.Printf("wrote offset %d\n", offset)
-	// 	}
-	// }
-
-	for offset := range 9 {
-		res, err := l.Read(offset)
-		if err != nil {
-			fmt.Printf("error reading offset %d: %v\n", offset, err)
-		} else {
-			fmt.Printf("read ts: %s\n", res)
-		}
-	}
+	
 }
