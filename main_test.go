@@ -19,12 +19,13 @@ const (
 	maxSegmentSize    = 40 // not a multiple of recordSize, so full segments have a byte to spare
 	recordsPerSegment = maxSegmentSize / recordSize
 	segmentBytes      = recordsPerSegment * recordSize // size of a full segment
+	indexInterval     = 20 // indexes every second record, so reads have to scan from an entry
 
 	noLimit = math.MaxInt
 )
 
 func testConfig(maxLogBytes int) Config {
-	return Config{MaxPayloadBytes: payloadSize, MaxSegmentBytes: maxSegmentSize, MaxLogBytes: maxLogBytes}
+	return Config{MaxPayloadBytes: payloadSize, MaxSegmentBytes: maxSegmentSize, MaxLogBytes: maxLogBytes, IndexIntervalBytes: indexInterval}
 }
 
 func payload(offset int) []byte {
@@ -98,12 +99,12 @@ func checkLog(t *testing.T, l *Log, from, to int) {
 	for _, seg := range l.segments {
 		wantLogs = append(wantLogs, filepath.Base(l.segmentPath(seg.baseOffset)))
 		wantIndexes = append(wantIndexes, filepath.Base(l.indexPath(seg.baseOffset)))
-		if got := fileSize(t, l.segmentPath(seg.baseOffset)); got != seg.size {
-			t.Errorf("segment %d is %d bytes on disk, but size = %d", seg.baseOffset, got, seg.size)
+		if got := fileSize(t, l.segmentPath(seg.baseOffset)); got != seg.segmentLogBytes {
+			t.Errorf("segment %d is %d bytes on disk, but size = %d", seg.baseOffset, got, seg.segmentLogBytes)
 		}
 		// the active index is preallocated, so only sealed ones have an exact size
-		if got := fileSize(t, l.indexPath(seg.baseOffset)); seg != l.activeSegment() && got != indexEntrySize*seg.cnt {
-			t.Errorf("index %d is %d bytes on disk, but cnt = %d", seg.baseOffset, got, seg.cnt)
+		if got := fileSize(t, l.indexPath(seg.baseOffset)); seg != l.activeSegment() && got != indexEntrySize*seg.indexEntries {
+			t.Errorf("index %d is %d bytes on disk, but indexEntries = %d", seg.baseOffset, got, seg.indexEntries)
 		}
 	}
 	if got := fileNames(t, l.segmentDir()); !slices.Equal(got, wantLogs) {
@@ -157,8 +158,9 @@ func must(t *testing.T, err error) {
 
 func TestOpenRejectsBadConfig(t *testing.T) {
 	tests := map[string]Config{
-		"record can't fit in a segment": {MaxPayloadBytes: 5, MaxSegmentBytes: 12, MaxLogBytes: 100},
-		"MaxLogBytes not set":           {MaxPayloadBytes: 5, MaxSegmentBytes: 13},
+		"record can't fit in a segment": {MaxPayloadBytes: 5, MaxSegmentBytes: 12, MaxLogBytes: 100, IndexIntervalBytes: 20},
+		"MaxLogBytes not set":           {MaxPayloadBytes: 5, MaxSegmentBytes: 13, IndexIntervalBytes: 20},
+		"IndexIntervalBytes not set":    {MaxPayloadBytes: 5, MaxSegmentBytes: 13, MaxLogBytes: 100},
 		"empty":                         {},
 	}
 	for name, cfg := range tests {
@@ -187,8 +189,8 @@ func TestSegmentSizes(t *testing.T) {
 			appendRecords(t, l, 20, 30)
 			checkLog(t, l, 0, 30)
 			for _, seg := range l.segments {
-				if seg.size > size {
-					t.Errorf("segment %d is %d bytes, over the limit of %d", seg.baseOffset, seg.size, size)
+				if seg.segmentLogBytes > size {
+					t.Errorf("segment %d is %d bytes, over the limit of %d", seg.baseOffset, seg.segmentLogBytes, size)
 				}
 			}
 		})
@@ -202,10 +204,20 @@ func TestLoweredLimitsKeepOldRecords(t *testing.T) {
 	appendRecords(t, l, 0, n)
 	mustClose(t, l)
 
-	l = mustOpenConfig(t, l.dir, Config{MaxPayloadBytes: 1, MaxSegmentBytes: 9, MaxLogBytes: noLimit})
+	l = mustOpenConfig(t, l.dir, Config{MaxPayloadBytes: 1, MaxSegmentBytes: 9, MaxLogBytes: noLimit, IndexIntervalBytes: indexInterval})
 	checkLog(t, l, 0, n)
 	if _, err := l.Append(payload(n)); err == nil {
 		t.Error("Append accepted a payload over the new limit")
+	}
+
+	// seals the second segment, whose index has more entries than the new limits allow.
+	// both segments are full and offsets are relative, so their indexes should be the same
+	if _, err := l.Append(nil); err != nil {
+		t.Fatal(err)
+	}
+	want, got := readFile(t, l.indexPath(0)), readFile(t, l.indexPath(recordsPerSegment))
+	if !bytes.Equal(got, want) {
+		t.Errorf("index sealed under the lowered limit = %v, want %v", got, want)
 	}
 }
 
@@ -234,9 +246,65 @@ func TestAppendEmptyPayload(t *testing.T) {
 	}
 }
 
-// empty payloads give the most records a segment can have, which must fit in the preallocated index
+// with several index entries per segment, every offset must be found, whether it's indexed or
+// between two entries. uses varying record sizes, so a wrong position can't line up by accident
+func TestSparseIndex(t *testing.T) {
+	cfg := Config{MaxPayloadBytes: 50, MaxSegmentBytes: 1000, MaxLogBytes: noLimit, IndexIntervalBytes: 100}
+	l := mustOpenConfig(t, t.TempDir(), cfg)
+	n := 200
+	record := func(offset int) []byte {
+		return append(payload(offset), make([]byte, offset*7%40)...)
+	}
+	check := func() {
+		t.Helper()
+		for offset := range n {
+			if got, err := l.Read(offset); err != nil || !bytes.Equal(got, record(offset)) {
+				t.Errorf("Read(%d) = %q, %v", offset, got, err)
+			}
+		}
+	}
+	for offset := range n {
+		if _, err := l.Append(record(offset)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if len(l.segments) < 3 {
+		t.Fatalf("got %d segments, want at least 3", len(l.segments))
+	}
+	for _, seg := range l.segments[:len(l.segments)-1] {
+		if seg.indexEntries < 2 || seg.indexEntries >= seg.segmentLogEntries {
+			t.Errorf("segment %d has %d index entries for %d records, want a sparse index", seg.baseOffset, seg.indexEntries, seg.segmentLogEntries)
+		}
+	}
+
+	active := l.activeSegment()
+	l = reopen(t, l)
+	check()
+	// Append continues from these, so recovery has to restore them exactly
+	got := l.activeSegment()
+	if got.indexEntries != active.indexEntries || got.lastIndexedPos != active.lastIndexedPos {
+		t.Errorf("recovered indexEntries, lastIndexedPos = %d, %d, want %d, %d",
+			got.indexEntries, got.lastIndexedPos, active.indexEntries, active.lastIndexedPos)
+	}
+
+	// a rebuilt index must be identical to the one Append wrote
+	path := l.indexPath(0)
+	want := readFile(t, path)
+	mustClose(t, l)
+	must(t, os.Remove(path))
+	l = mustOpenConfig(t, l.dir, cfg)
+	if got := readFile(t, path); !bytes.Equal(got, want) {
+		t.Errorf("rebuilt index = %v, want %v", got, want)
+	}
+	check()
+}
+
+// empty payloads and an interval of one header index every record, which is the most entries
+// a segment can have, and must fit in the preallocated index
 func TestFullIndex(t *testing.T) {
 	cfg := testConfig(noLimit)
+	cfg.IndexIntervalBytes = headerSize
 	cfg.MaxSegmentBytes = 10 * headerSize
 	l := mustOpenConfig(t, t.TempDir(), cfg)
 	for range 25 {
@@ -244,7 +312,7 @@ func TestFullIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := l.segments[0].cnt; got != 10 {
+	if got := l.segments[0].segmentLogEntries; got != 10 {
 		t.Errorf("first segment has %d records, want 10", got)
 	}
 	l = reopen(t, l)
@@ -447,7 +515,7 @@ func TestFailedRebuildKeepsOldIndex(t *testing.T) {
 
 	// a non-empty directory in the temp file's place makes writing it fail
 	must(t, os.MkdirAll(filepath.Join(l.indexPath(0)+".tmp", "x"), 0755))
-	if err := l.rebuildIndex(0, nil); err == nil {
+	if _, _, err := l.rebuildIndex(0, nil); err == nil {
 		t.Fatal("rebuildIndex succeeded, want an error")
 	}
 	if got := readFile(t, l.indexPath(0)); !bytes.Equal(got, want) {
