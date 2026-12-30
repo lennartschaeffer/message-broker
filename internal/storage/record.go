@@ -17,6 +17,22 @@ const headerSize int = 8
 // kept separate from I/O errors, since recovery truncates on this and must never truncate on those
 var errCorrupt = errors.New("corrupt record")
 
+func encodeRecord(b []byte) ([] byte) {
+	n := len(b)
+	length := make([] byte, 4)
+	binary.BigEndian.PutUint32(length, uint32(n))
+
+	payload := b
+
+	combined := slices.Concat(length, payload)
+	checksum := crc32.ChecksumIEEE(combined)
+	checksumBytes := make([] byte, 4)
+	binary.BigEndian.PutUint32(checksumBytes, checksum)
+
+	// create frame in the shape [crc checksum] [length] [payload]
+	return slices.Concat(checksumBytes, length, payload)
+}
+
 // like io.ReadFull, but running out of file is errCorrupt. real I/O errors are returned as-is
 func readFullRecord(r io.Reader, buf []byte) error {
 	_, err := io.ReadFull(r, buf)

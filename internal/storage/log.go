@@ -2,10 +2,8 @@
 package storage
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"os"
 	"path/filepath"
 	"slices"
@@ -192,49 +190,6 @@ func (l *Log) roll() (error) {
 		return err
 	}
 	return nil
-}
-
-func (seg *Segment) append(frame []byte, indexIntervalBytes int) (error) {
-	// write and sync each segment record
-	if _, err := seg.log.Write(frame); err != nil {
-		return err
-	}
-	if err := seg.log.Sync(); err != nil {
-		return err
-	}
-
-	if shouldIndex(seg.segmentLogBytes, seg.lastIndexedPos, indexIntervalBytes) {
-		relativeOffsetBytes := make([] byte, 4)
-		bytePosition := make([] byte, 4)
-		relativeOffset := seg.segmentLogEntries // store the relative offset so that we need less bytes per record
-		binary.BigEndian.PutUint32(relativeOffsetBytes, uint32(relativeOffset))
-		binary.BigEndian.PutUint32(bytePosition, uint32(seg.segmentLogBytes))
-		idxRecord := slices.Concat(relativeOffsetBytes, bytePosition)
-
-		copy(seg.indexMm[seg.indexEntries*indexEntrySize:], idxRecord)
-		seg.indexEntries++
-		seg.lastIndexedPos = seg.segmentLogBytes
-	}
-
-	seg.segmentLogEntries++
-	seg.segmentLogBytes += len(frame)
-	return nil
-}
-
-func encodeRecord(b []byte) ([] byte) {
-	n := len(b)
-	length := make([] byte, 4)
-	binary.BigEndian.PutUint32(length, uint32(n))
-
-	payload := b
-
-	combined := slices.Concat(length, payload)
-	checksum := crc32.ChecksumIEEE(combined)
-	checksumBytes := make([] byte, 4)
-	binary.BigEndian.PutUint32(checksumBytes, checksum)
-
-	// create frame in the shape [crc checksum] [length] [payload]
-	return slices.Concat(checksumBytes, length, payload)
 }
 
 // does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
