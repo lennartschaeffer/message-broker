@@ -59,9 +59,13 @@ type Log struct{
 	dir string
 	cfg Config
 	segments []*Segment
+	failure error // set by the first failed append, after which all appends are rejected
 }
 
 var errOffsetNotFound = errors.New("offset not found")
+
+// the log can't be appended to until it's reopened, which runs recovery
+var errLogFailed = errors.New("log failed, reopen it to append again")
 
 func (s *Segment) Close() error {
 	return errors.Join(s.unmapIndex(), s.log.Close(), s.index.Close())
@@ -409,12 +413,29 @@ func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
 	return data, nil
 }
 
-// adds a record to the end of the log and returns its offset
+// adds a record to the end of the log and returns its offset.
+// if that fails partway, the files may not match what's in memory anymore, so this and all later
+// appends return errLogFailed until the log is reopened. the failed step is never retried: after a
+// failed fsync the kernel may have dropped the unwritten data, so a second fsync could wrongly succeed
 func (l *Log) Append(b [] byte) (int, error) {
-	n := len(b)
-	if n > l.cfg.MaxPayloadBytes {
+	if l.failure != nil {
+		return 0, l.failure
+	}
+	// checked before anything is touched, so this doesn't fail the log
+	if len(b) > l.cfg.MaxPayloadBytes {
 		return 0, errors.New("data exceeds maximum byte size")
 	}
+	offset, err := l.appendRecord(b)
+	if err != nil {
+		l.failure = fmt.Errorf("%w: %w", errLogFailed, err)
+		return 0, l.failure
+	}
+	return offset, nil
+}
+
+// does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
+func (l *Log) appendRecord(b []byte) (int, error) {
+	n := len(b)
 	length := make([] byte, 4)
 	binary.BigEndian.PutUint32(length, uint32(n))
 
@@ -516,6 +537,11 @@ func (l *Log) Read(offset int) ([]byte, error) {
 
 	// the active index is preallocated, so only the first indexEntries are real
 	entries := targetSegment.indexEntries
+
+	// if sealing failed partway, the index may have been unmapped and not mapped again
+	if entries*indexEntrySize > len(targetSegment.indexMm) {
+		return nil, fmt.Errorf("index %s isn't mapped, reopen the log to rebuild it", targetSegment.index.Name())
+	}
 
 	/**
 		binary search the index for the largest offset that is <= the target offset
