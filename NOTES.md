@@ -15,3 +15,23 @@
 ### fsync for durable writes
 
 - the standard `fp.Write` will use the `write()` sys call, and the OS caches those changes by default for performance. to protect against data loss, e.g. the system crashing, we call fsync which blocks until that cached data is safely written to permanent storage
+
+## benchmarks
+
+### append baseline: one fsync per record (2026-12-30)
+
+- before group commit: a single writer goroutine, which fsyncs every record separately
+- 1 KiB records. each writer waits for its append to return before sending the next, so latency includes queueing behind the other writers
+- Apple M5, macOS 27.0.1, Go 1.27.5
+- `go test -run '^$' -bench Append -benchtime 1000x -count 5 ./internal/storage`
+
+median of 5 runs, taken separately for each column:
+
+| writers | appends/s | MB/s | p50 (ms) | p99 (ms) |
+|---|---|---|---|---|
+| 1 | 293 | 0.30 | 3.07 | 4.19 |
+| 8 | 285 | 0.29 | 28.0 | 31.1 |
+| 64 | 290 | 0.30 | 221 | 243 |
+
+- throughput stays the same with more writers, since every record needs its own fsync (~3.4 ms per append) and they run one after another
+- so latency grows with the number of writers: each append waits for the ones queued before it

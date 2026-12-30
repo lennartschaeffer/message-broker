@@ -41,7 +41,6 @@ func BenchmarkAppend(b *testing.B) {
 			}
 			defer l.Close()
 
-			var mu sync.Mutex // Log has no lock of its own yet. remove this once it does
 			var next atomic.Int64
 			latencies := make([]time.Duration, b.N) // includes waiting for the other writers
 
@@ -56,9 +55,7 @@ func BenchmarkAppend(b *testing.B) {
 							return
 						}
 						start := time.Now()
-						mu.Lock()
 						_, err := l.Append(data)
-						mu.Unlock()
 						latencies[i] = time.Since(start)
 						if err != nil {
 							b.Error(err)
