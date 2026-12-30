@@ -334,6 +334,63 @@ func TestConcurrentReads(t *testing.T) {
 	wg.Wait()
 }
 
+// run with -race. reads happen while the writer is appending, rolling and deleting segments
+func TestConcurrentAppendsAndReads(t *testing.T) {
+	limits := map[string]int{
+		"no retention": noLimit,
+		"retention":    2 * segmentBytes,
+	}
+	for name, limit := range limits {
+		t.Run(name, func(t *testing.T) {
+			l := mustOpen(t, t.TempDir(), limit)
+			const writers = 8
+			const perWriter = 5 * recordsPerSegment
+
+			var mu sync.Mutex
+			stored := map[int][]byte{} // what was appended at each offset
+
+			var wg sync.WaitGroup
+			for w := range writers {
+				wg.Go(func() {
+					for i := range perWriter {
+						want := payload(w*perWriter + i) // different for every append
+						offset, err := l.Append(want)
+						if err != nil {
+							t.Errorf("Append: %v", err)
+							return
+						}
+						mu.Lock()
+						if _, ok := stored[offset]; ok {
+							t.Errorf("offset %d was returned twice", offset)
+						}
+						stored[offset] = want
+						mu.Unlock()
+
+						// a record has to be readable as soon as Append returns
+						got, err := l.Read(offset)
+						if limit != noLimit && errors.Is(err, errOffsetNotFound) {
+							continue // the other writers already pushed it out
+						}
+						if err != nil || !bytes.Equal(got, want) {
+							t.Errorf("Read(%d) = %q, %v, want %q", offset, got, err, want)
+						}
+					}
+				})
+			}
+			wg.Wait()
+
+			first := l.segments[0].baseOffset
+			if deleted := first > 0; deleted != (limit != noLimit) {
+				t.Errorf("first offset is %d with a limit of %d", first, limit)
+			}
+			record := func(offset int) []byte { return stored[offset] }
+			checkLogFunc(t, l, first, writers*perWriter, record)
+			l = reopen(t, l)
+			checkLogFunc(t, l, first, writers*perWriter, record)
+		})
+	}
+}
+
 // ---- restart and recovery ----
 
 func TestReopen(t *testing.T) {
