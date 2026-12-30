@@ -246,6 +246,9 @@ func Open(dir string, cfg Config) (*Log, error) {
 	if validBytes != size {
 		if err := os.Truncate(lastPath, int64(validBytes)); err != nil { return nil, err }
 	}
+	// if the process was killed between write and sync, the scan may have read records that are only in the
+	// page cache. sync them (and the truncate) before anyone can read them.
+	if err := syncPath(lastPath); err != nil { return nil, err }
 	indexEntries, lastIndexedPos, err := l.rebuildIndex(baseOffsets[last], bytePositions)
 	if err != nil { return nil, err }
 
