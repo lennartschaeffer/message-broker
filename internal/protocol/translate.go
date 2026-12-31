@@ -25,7 +25,13 @@ const (
 )
 
 type ErrorCode uint16
-const ErrorNone ErrorCode = 0
+
+const (
+	ErrorNone               ErrorCode = 0
+	ErrorUnknownRequestType ErrorCode = 1
+	ErrorInvalidRequest     ErrorCode = 2 // the client's fault, retrying won't help
+	ErrorInternal           ErrorCode = 3
+)
 
 //	request:  [size u32][type u8][version u8][correlationID u32][body]
 //	response: [size u32][correlationID u32][error u16][body]
