@@ -65,6 +65,8 @@ var ErrOffsetNotFound = errors.New("offset not found")
 // the log can't be appended to until it's reopened, which runs recovery
 var ErrLogFailed = errors.New("log failed, reopen it to append again")
 
+var ErrClosed = errors.New("log is closed")
+
 // closes every segment's files
 func (l *Log) Close() error {
 	l.mu.Lock()
@@ -275,7 +277,7 @@ func (l *Log) Append(b [] byte) (int, error) {
 	l.mu.RLock()
 	if l.closed {
 		l.mu.RUnlock()
-		return 0, errors.New("append channel closed")
+		return 0, ErrClosed
 	}
 	doneCh := make(chan result, 1)
 	req := appendReq{frame: encodeRecord(b), done: doneCh}
