@@ -428,3 +428,29 @@ func (l *Log) Read(offset int) ([]byte, error) {
 
 	return seg.read(relativeOffset)
 }
+
+// returns encoded records starting at offset, up to the end of its segment. the last one may be cut short.
+// the first record is always whole, even if it's larger than maxBytes
+func (l *Log) ReadBatch(offset, maxBytes int) (records []byte, highWatermark int, err error) {
+	l.segmentMu.RLock()
+	defer l.segmentMu.RUnlock()
+
+	highWatermark = l.nextOffset()
+	if offset == highWatermark {
+		return nil, highWatermark, nil // caught up
+	}
+	if offset < 0 || offset > highWatermark {
+		return nil, 0, ErrOffsetNotFound
+	}
+
+	seg, err := l.findSegment(offset)
+	if err != nil { return nil, 0, err }
+
+	relativeOffset := offset - seg.baseOffset
+	pos, size, err := seg.findBatch(relativeOffset, maxBytes)
+	if err != nil { return nil, 0, err }
+
+	records = make([]byte, size)
+	if err := readFullAt(seg.log, records, pos); err != nil { return nil, 0, err }
+	return records, highWatermark, nil
+}
