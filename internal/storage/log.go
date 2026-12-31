@@ -19,8 +19,8 @@ type Config struct {
 	IndexIntervalBytes int // minimum distance in the log between two indexed records
 }
 
-	
-const MaxBatchBytes = 1024
+// a batch stops collecting records once it reaches this size, so it can exceed it by at most one record
+const MaxBatchBytes = 1 << 20
 
 func (c Config) validate() error {
 	// every record Append allows has to fit in a segment
@@ -177,22 +177,68 @@ func (l *Log) writeLoop() {
 	defer close(l.writerDone) // tells Close we're finished
 
     for req := range l.appendRequests {
-		batchedRequests := l.batch(req)
-		for _, br := range batchedRequests {
+		var group []appendReq 
+		groupBytes := 0
+		for _, br := range l.batch(req) {
+			newSegmentLogSize := l.activeSegment().segmentLogBytes + groupBytes + len(br.frame)
+			// the segment can't fit this record on top of the group, so finish the segment and start a new one
+			if l.failure == nil && newSegmentLogSize > l.cfg.MaxSegmentBytes {
+				l.flushBatch(group)
+				group, groupBytes = nil, 0
+
+				// rolling syncs the segment again, which must not happen after a failed flush
+				if l.failure == nil {
+					if err := l.rollAndRetain(); err != nil {
+						l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
+					}
+				}
+			}
+
 			if l.failure != nil {
-            	br.done <- result{err: l.failure}
-            	continue
+				br.done <- result{err: l.failure}
+				continue
 			}
-			offset, err := l.appendRecord(br.frame) // changed to take a frame
-			if err != nil {
-				l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
-				err = l.failure
-			}
-			br.done <- result{offset, err}
+
+			group = append(group, br)
+			groupBytes += len(br.frame)
 		}
+		l.flushBatch(group)
     }
 }
 
+// writes the group to the active segment with a single fsync, then replies to every caller in it.
+// if the write fails, nothing is committed and the log is marked as failed
+func (l *Log) flushBatch(group []appendReq) {
+	if len(group) == 0 { return }
+
+	var groupBytes []byte
+	for _, req := range group {
+		groupBytes = append(groupBytes, req.frame...)
+	}
+
+	seg := l.activeSegment()
+	if err := seg.write(groupBytes); err != nil {
+		l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
+		for _, req := range group {
+			req.done <- result{err: l.failure}
+		}
+		return
+	}
+
+	// commit each frame on its own since this is all in-memory work
+	firstOffset := l.nextOffset()
+	l.segmentMu.Lock()
+	for _, req := range group {
+		seg.commit(len(req.frame), l.cfg.IndexIntervalBytes)
+	}
+	l.segmentMu.Unlock()
+
+	for i, req := range group {
+		req.done <- result{offset: firstOffset + i}
+	}
+}
+
+// drains the appendRequests channel while we can fit more messages in our batch
 func (l *Log) batch(rq appendReq) ([]appendReq) {
 	totalBytes := len(rq.frame)
 	var requests []appendReq
@@ -238,31 +284,6 @@ func (l *Log) Append(b [] byte) (int, error) {
 	res := <- req.done
 
 	return res.offset, res.err
-}
-
-// does the actual append, rolling to a new segment if needed. only called by Append, which handles errors
-func (l *Log) appendRecord(frame []byte) (int, error) {
-	offset := l.nextOffset()
-	seg := l.activeSegment()
-
-	// if this record will exceeds the max limit of the segment, make a new one and add it there
-	if len(frame) + seg.segmentLogBytes > l.cfg.MaxSegmentBytes {
-		if err := l.rollAndRetain(); err != nil {
-			return 0, err
-		}
-		seg = l.activeSegment()
-	}
-
-	// the slow part, done without the lock so reads aren't blocked by the fsync
-	if err := seg.write(frame); err != nil {
-		return 0, err
-	}
-
-	l.segmentMu.Lock()
-	seg.commit(len(frame), l.cfg.IndexIntervalBytes)
-	l.segmentMu.Unlock()
-
-	return offset, nil
 }
 
 func (l *Log) rollAndRetain() error {

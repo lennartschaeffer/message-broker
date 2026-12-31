@@ -28,10 +28,24 @@
 median of 5 runs, taken separately for each column:
 
 | writers | appends/s | MB/s | p50 (ms) | p99 (ms) |
-|---|---|---|---|---|
-| 1 | 293 | 0.30 | 3.07 | 4.19 |
-| 8 | 285 | 0.29 | 28.0 | 31.1 |
-| 64 | 290 | 0.30 | 221 | 243 |
+| ------- | --------- | ---- | -------- | -------- |
+| 1       | 293       | 0.30 | 3.07     | 4.19     |
+| 8       | 285       | 0.29 | 28.0     | 31.1     |
+| 64      | 290       | 0.30 | 221      | 243      |
 
 - throughput stays the same with more writers, since every record needs its own fsync (~3.4 ms per append) and they run one after another
 - so latency grows with the number of writers: each append waits for the ones queued before it
+
+### append with group commit (2026-12-30)
+
+- same workload, machine and command as the baseline, also the median of 5 runs for each column:
+
+| writers | appends/s | vs baseline | MB/s | p50 (ms) | p99 (ms) |
+| ------- | --------- | ----------- | ---- | -------- | -------- |
+| 1       | 286       | 1.0x        | 0.29 | 3.22     | 4.13     |
+| 8       | 1074      | 3.8x        | 1.10 | 7.91     | 8.98     |
+| 64      | 8408      | 29x         | 8.61 | 7.84     | 8.27     |
+
+- throughput now grows with the number of writers, since they share fsyncs. a single writer has nobody to share with, so it stays the same
+- latency barely changes between 8 and 64 writers (p50 at 64 writers went from 221 ms to 7.8 ms). it's about two fsyncs: an append usually arrives while one is running, waits for it, and then goes into the next one
+- the speedup is about half the number of writers, probably for the same reason: while one half is being synced, the other half is queueing for the next batch
