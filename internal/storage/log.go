@@ -85,6 +85,8 @@ var ErrEmptyBatch = errors.New("batch has no records")
 
 var ErrBatchTooLarge = errors.New("batch doesn't fit in a segment")
 
+var ErrPayloadTooLarge = errors.New("data exceeds maximum byte size")
+
 // closes every segment's files
 func (l *Log) Close() error {
 	l.mu.Lock()
@@ -317,7 +319,7 @@ func (l *Log) AppendBatch(payloads [][]byte) (int, error) {
 	totalBytes := 0
 	for i, payload := range payloads {
 		if len(payload) > l.cfg.MaxPayloadBytes {
-			return 0, errors.New("data exceeds maximum byte size")
+			return 0, ErrPayloadTooLarge
 		}
 		recordSizes[i] = headerSize + len(payload)
 		totalBytes += recordSizes[i]
