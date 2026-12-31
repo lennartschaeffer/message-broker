@@ -31,7 +31,10 @@ const (
 	ErrorUnknownRequestType ErrorCode = 1
 	ErrorInvalidRequest     ErrorCode = 2 // the client's fault, retrying won't help
 	ErrorInternal           ErrorCode = 3
+	ErrorUnsupportedVersion ErrorCode = 4
 )
+
+const CurrentVersion uint8 = 1
 
 //	request:  [size u32][type u8][version u8][correlationID u32][body]
 //	response: [size u32][correlationID u32][error u16][body]
