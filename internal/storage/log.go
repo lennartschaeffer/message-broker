@@ -12,28 +12,38 @@ import (
 	"sync"
 )
 
+type FsyncPolicy int
+
+const (
+	FsyncBatch FsyncPolicy = iota // fsync every batch before replying, default
+	FsyncNone // leave flushing to the OS
+)
+
 type Config struct {
 	MaxPayloadBytes int
 	MaxSegmentBytes int
 	MaxLogBytes int
 	IndexIntervalBytes int // minimum distance in the log between two indexed records
+	FsyncPolicy FsyncPolicy // will add interval later if time
 }
 
 // a batch stops collecting records once it reaches this size, so it can exceed it by at most one record
 const MaxBatchBytes = 1 << 20
 
 func (c Config) validate() error {
-	// every record Append allows has to fit in a segment
 	if largest := headerSize + c.MaxPayloadBytes; largest > c.MaxSegmentBytes {
 		return fmt.Errorf("MaxSegmentBytes (%d) is too small for the largest record (%d)", c.MaxSegmentBytes, largest)
 	}
-	// forgetting to set it would delete everything but the active segment
 	if c.MaxLogBytes <= 0 {
 		return fmt.Errorf("MaxLogBytes (%d) must be positive", c.MaxLogBytes)
 	}
-	// the index capacity is calculated by dividing by it
 	if c.IndexIntervalBytes <= 0 {
 		return fmt.Errorf("IndexIntervalBytes (%d) must be positive", c.IndexIntervalBytes)
+	}
+	switch c.FsyncPolicy {
+	case FsyncBatch, FsyncNone:
+	default:
+		return fmt.Errorf("unknown FsyncPolicy (%d)", c.FsyncPolicy)
 	}
 	return nil
 }
@@ -226,6 +236,16 @@ func (l *Log) flushBatch(group []appendReq) {
 		}
 		return
 	}
+	
+	if l.cfg.FsyncPolicy == FsyncBatch {
+		if err := seg.sync(); err != nil { // only fsync on batch
+			l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
+			for _, req := range group {
+				req.done <- result{err: l.failure}
+			}
+			return
+		} 
+	} 
 
 	// commit each frame on its own since this is all in-memory work
 	firstOffset := l.nextOffset()

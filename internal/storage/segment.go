@@ -43,12 +43,12 @@ func (s *Segment) seal() error {
 	return err
 }
 
-// writes a record to the end of the log file and syncs it. readers can't see it until commit is called,
-// so this doesn't need the segment lock
 func (seg *Segment) write(frame []byte) error {
-	if _, err := seg.log.Write(frame); err != nil {
-		return err
-	}
+	_, err := seg.log.Write(frame); 
+	return err
+}
+
+func (seg *Segment) sync() error {
 	return seg.log.Sync()
 }
 
