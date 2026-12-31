@@ -8,6 +8,8 @@ import (
 	"slices"
 
 	"golang.org/x/sys/unix"
+
+	"message-broker/internal/record"
 )
 
 type Segment struct {
@@ -86,6 +88,32 @@ func (s *Segment) read(relativeOffset int) ([]byte, error) {
 
 		current++
 		pos += headerSize + len(data)
+	}
+}
+
+// returns where in the log file a batch starting at relativeOffset is, and its size in bytes.
+// relativeOffset has to exist in this segment
+func (s *Segment) findBatch(relativeOffset, maxBytes int) (pos, size int, err error) {
+	current, pos, err := s.lookup(relativeOffset)
+	if err != nil { return 0, 0, err }
+
+	header := make([]byte, headerSize)
+	for {
+		if err := readFullAt(s.log, header, pos); err != nil { return 0, 0, err }
+		recordBytes := headerSize + int(record.PayloadBytes(header))
+		// the file can be longer than this, but anything after it isn't committed
+		bytesLeft := s.segmentLogBytes - pos
+		if recordBytes > bytesLeft {
+			return 0, 0, fmt.Errorf("%w: length runs past the end of the segment", errCorrupt)
+		}
+
+		if current == relativeOffset {
+			size = max(maxBytes, recordBytes) // at least one whole record
+			size = min(size, bytesLeft)
+			return pos, size, nil
+		}
+		current++
+		pos += recordBytes
 	}
 }
 
