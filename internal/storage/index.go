@@ -39,6 +39,7 @@ func (l *Log) openIndexMm(index *os.File, active bool) ([]byte, error) {
 }
 
 // binary searches the index for the last entry at or before relativeOffset.
+// returns the last entry's offset value, bytePosition in the log (pos), and any errors
 func (s *Segment) lookup(relativeOffset int) (entryOffset int, pos int, err error) {
 	// if sealing failed partway, the index may have been unmapped and not mapped again
 	if s.indexEntries*indexEntrySize > len(s.indexMm) {

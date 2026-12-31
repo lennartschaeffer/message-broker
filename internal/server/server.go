@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -142,6 +143,8 @@ func (s *Server) handle(req protocol.Request) protocol.Response {
 		code = protocol.ErrorUnsupportedVersion
 	case req.Type == protocol.Produce:
 		body, code = s.handleProduce(req.Body)
+	case req.Type == protocol.Fetch:
+		body, code = s.handleFetch(req.Body)
 	default:
 		code = protocol.ErrorUnknownRequestType
 	}
@@ -170,5 +173,33 @@ func (s *Server) handleProduce(body []byte) ([]byte, protocol.ErrorCode) {
 	}
 	// encode the base offset
 	response := protocol.ProduceResponse{BaseOffset: uint64(firstOffset)}
+	return response.Encode(), protocol.ErrorNone
+}
+
+// returns an encoded FetchResponse, or an error code and no body
+func (s *Server) handleFetch(body []byte) ([]byte, protocol.ErrorCode) {
+	req, err := protocol.DecodeFetchRequest(body)
+	if err != nil {
+		return nil, protocol.ErrorInvalidRequest
+	}
+	if req.Offset > math.MaxInt { // would turn negative as an int
+		return nil, protocol.ErrorOffsetOutOfRange
+	}
+
+	maxBytes := min(int(req.MaxBytes), protocol.MaxFetchRecordBytes)
+	records, highWatermark, err := s.log.ReadBatch(int(req.Offset), maxBytes)
+	if errors.Is(err, storage.ErrOffsetNotFound) {
+		return nil, protocol.ErrorOffsetOutOfRange
+	}
+	if err != nil {
+		log.Printf("error reading batch at offset %d: %v", req.Offset, err)
+		return nil, protocol.ErrorInternal
+	}
+
+	response := protocol.FetchResponse{
+		BaseOffset:    req.Offset,
+		HighWatermark: uint64(highWatermark),
+		Records:       records,
+	}
 	return response.Encode(), protocol.ErrorNone
 }
