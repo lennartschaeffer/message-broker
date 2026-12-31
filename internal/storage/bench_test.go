@@ -20,11 +20,18 @@ func frame(payload []byte) []byte {
 	return slices.Concat(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(body)), body)
 }
 
-// durable appends of 1 KiB records from several concurrent writers, who each wait for their
-// append to return before sending the next. every append does its own fsync, so this is the
-// baseline for group commit, which should be measured with the same workload.
-// run with: go test -run '^$' -bench Append -benchtime 1000x -count 5
+// appends of 1 KiB records with each fsync policy, from several concurrent writers, who each wait
+// for their append to return before sending the next. with FsyncBatch, more writers means more
+// records sharing each fsync.
+// none is so much faster that it needs more iterations to measure, but the segment only fits ~65000:
+// go test -run '^$' -bench Append/fsync=batch -benchtime 1000x -count 5
+// go test -run '^$' -bench Append/fsync=none -benchtime 60000x -count 5
 func BenchmarkAppend(b *testing.B) {
+	b.Run("fsync=batch", func(b *testing.B) { benchmarkAppend(b, FsyncBatch) })
+	b.Run("fsync=none", func(b *testing.B) { benchmarkAppend(b, FsyncNone) })
+}
+
+func benchmarkAppend(b *testing.B, policy FsyncPolicy) {
 	const recordBytes = 1024
 	data := make([]byte, recordBytes)
 	for i := range data {
@@ -34,7 +41,7 @@ func BenchmarkAppend(b *testing.B) {
 	for _, writers := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("writers=%d", writers), func(b *testing.B) {
 			// large enough that the log doesn't roll, so only the append itself is measured
-			cfg := Config{MaxPayloadBytes: recordBytes, MaxSegmentBytes: 64 << 20, MaxLogBytes: noLimit, IndexIntervalBytes: 4096}
+			cfg := Config{MaxPayloadBytes: recordBytes, MaxSegmentBytes: 64 << 20, MaxLogBytes: noLimit, IndexIntervalBytes: 4096, FsyncPolicy: policy}
 			l, err := Open(b.TempDir(), cfg)
 			if err != nil {
 				b.Fatal(err)
@@ -72,8 +79,8 @@ func BenchmarkAppend(b *testing.B) {
 			}
 			slices.Sort(latencies)
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "appends/s")
-			b.ReportMetric(float64(latencies[b.N/2].Microseconds())/1000, "p50-ms")
-			b.ReportMetric(float64(latencies[b.N*99/100].Microseconds())/1000, "p99-ms")
+			b.ReportMetric(latencies[b.N/2].Seconds()*1000, "p50-ms")
+			b.ReportMetric(latencies[b.N*99/100].Seconds()*1000, "p99-ms")
 		})
 	}
 }

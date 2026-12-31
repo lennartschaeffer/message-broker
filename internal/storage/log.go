@@ -86,6 +86,10 @@ func (l *Log) Close() error {
 	l.mu.Unlock()
 	<-l.writerDone
 
+	if l.failure == nil { //fsync on close
+		l.activeSegment().sync()
+	}
+
 	l.segmentMu.Lock()
 	res := l.closeSegments()
 	l.segmentMu.Unlock()
