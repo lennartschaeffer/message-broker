@@ -32,6 +32,7 @@ const (
 	ErrorInvalidRequest     ErrorCode = 2 // the client's fault, retrying won't help
 	ErrorInternal           ErrorCode = 3
 	ErrorUnsupportedVersion ErrorCode = 4
+	ErrorOffsetOutOfRange   ErrorCode = 5
 )
 
 const CurrentVersion uint8 = 1

@@ -18,8 +18,11 @@ var ErrInvalidBody = errors.New("invalid body")
 const (
 	produceResponseBytes     = 8     
 	fetchRequestBytes        = 8 + 4 
-	fetchResponseHeaderBytes = 8 + 8 
+	fetchResponseHeaderBytes = 8 + 8
 )
+
+// the most record bytes that fit in one fetch response
+const MaxFetchRecordBytes = MaxFrameBytes - responseHeaderBytes - fetchResponseHeaderBytes
 
 type ProduceResponse struct {
 	BaseOffset uint64 
