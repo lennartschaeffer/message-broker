@@ -6,6 +6,8 @@ import (
 	"os"
 	"testing"
 	"testing/synctest"
+
+	"message-broker/internal/record"
 )
 
 // after a failed write, sync or roll, what's on disk may not match what's in memory,
@@ -86,7 +88,7 @@ func TestFailedBatchWrite(t *testing.T) {
 				l := mustOpenConfig(t, t.TempDir(), cfg)
 
 				// unlike in Append, done is unbuffered, so the writer is stuck until we receive the reply
-				first := appendReq{frame: encodeRecord(payload(0)), done: make(chan result)}
+				first := appendReq{frame: record.Append(nil, payload(0)), recordSizes: []int{recordSize}, done: make(chan result)}
 				l.appendRequests <- first
 				synctest.Wait() // otherwise the appends below could still join the first one's batch
 
