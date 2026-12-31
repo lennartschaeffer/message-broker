@@ -391,6 +391,59 @@ func TestConcurrentAppendsAndReads(t *testing.T) {
 	}
 }
 
+// run with -race. every append that races Close either succeeds and is still there after a restart,
+// or returns ErrClosed and leaves nothing behind. a bug here can also show up as a panic
+// (send on a closed channel) or a hang (an append that never gets its reply)
+func TestCloseRacingAppend(t *testing.T) {
+	const rounds = 20 // each round only gets one chance to hit the race
+	const writers = 8
+
+	for range rounds {
+		l := mustOpen(t, t.TempDir(), noLimit)
+
+		var mu sync.Mutex
+		stored := map[int][]byte{} // what was appended at each offset
+
+		var running, wg sync.WaitGroup
+		running.Add(writers)
+		for w := range writers {
+			wg.Go(func() {
+				for i := 0; ; i++ {
+					want := payload(w*10000 + i) // different for every append
+					offset, err := l.Append(want)
+					if i == 0 {
+						running.Done()
+					}
+					if err != nil {
+						if !errors.Is(err, ErrClosed) {
+							t.Errorf("Append error = %v, want ErrClosed", err)
+						}
+						return
+					}
+					mu.Lock()
+					if _, ok := stored[offset]; ok {
+						t.Errorf("offset %d was returned twice", offset)
+					}
+					stored[offset] = want
+					mu.Unlock()
+				}
+			})
+		}
+
+		// the writers only stop once they see the log is closed, so Close always overlaps with appends
+		running.Wait()
+		if err := l.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		wg.Wait()
+
+		// exactly the successful appends: a missing one was lost, an extra one was written despite ErrClosed
+		l = mustOpenConfig(t, l.dir, l.cfg)
+		checkLogFunc(t, l, 0, len(stored), func(offset int) []byte { return stored[offset] })
+		mustClose(t, l)
+	}
+}
+
 // ---- restart and recovery ----
 
 func TestReopen(t *testing.T) {

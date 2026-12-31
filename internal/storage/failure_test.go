@@ -2,8 +2,10 @@ package storage
 
 import (
 	"errors"
+	"io"
 	"os"
 	"testing"
+	"testing/synctest"
 )
 
 // after a failed write, sync or roll, what's on disk may not match what's in memory,
@@ -59,6 +61,101 @@ func TestFailedWrite(t *testing.T) {
 	checkLog(t, l, 0, 1)
 	appendRecords(t, l, 1, 5)
 	checkLog(t, l, 0, 5)
+}
+
+// when a batch can't be written, every append in it has to fail, not just the first
+func TestFailedBatchWrite(t *testing.T) {
+	const batchSize = 5
+	tests := []struct {
+		name            string
+		maxSegmentBytes int
+		wantWritten     int // records in the failed write
+	}{
+		{"batch fits in the segment", 1000, batchSize},
+		// the first record is already in the segment. the rest of the batch comes after the failure,
+		// so it must be rejected without rolling
+		{"batch needs a new segment", segmentBytes, recordsPerSegment - 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// synctest.Wait returns once every other goroutine is blocked, so we know when all appends
+			// are waiting for the writer. that way they're always collected into one batch
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testConfig(noLimit)
+				cfg.MaxSegmentBytes = tt.maxSegmentBytes
+				l := mustOpenConfig(t, t.TempDir(), cfg)
+
+				// unlike in Append, done is unbuffered, so the writer is stuck until we receive the reply
+				first := appendReq{frame: encodeRecord(payload(0)), done: make(chan result)}
+				l.appendRequests <- first
+				synctest.Wait() // otherwise the appends below could still join the first one's batch
+
+				errs := make(chan error, batchSize)
+				for i := range batchSize {
+					go func() {
+						_, err := l.Append(payload(i + 1))
+						errs <- err
+					}()
+				}
+				synctest.Wait()
+
+				// a pipe accepts the write but can't be synced. it also lets us see what was written
+				r, w, err := os.Pipe()
+				must(t, err)
+				defer r.Close()
+				seg := l.activeSegment()
+				file := seg.log
+				seg.log = w
+
+				if res := <-first.done; res.err != nil || res.offset != 0 {
+					t.Fatalf("first append = %d, %v, want offset 0", res.offset, res.err)
+				}
+				var failure error
+				for i := range batchSize {
+					err := <-errs
+					if !errors.Is(err, ErrLogFailed) {
+						t.Errorf("Append error = %v, want ErrLogFailed", err)
+					}
+					if i == 0 {
+						failure = err
+					}
+					// compares identity: rolling after the failure would fail too, and replace the error
+					if err != failure {
+						t.Errorf("Append error = %v, want the same error for the whole batch: %v", err, failure)
+					}
+				}
+
+				seg.log = file
+				must(t, w.Close())
+				written, err := io.ReadAll(r)
+				must(t, err)
+				if want := tt.wantWritten * recordSize; len(written) != want {
+					t.Fatalf("%d bytes were written, want %d in a single batch", len(written), want)
+				}
+
+				// none of the batch is visible, and the log stays failed
+				checkAppendsRejected(t, l)
+				checkLog(t, l, 0, 1)
+
+				// a crash can leave any part of the batch on disk, here one record and half of the next.
+				// recovery keeps the whole one even though its append failed: an error means that a record
+				// may be lost, not that it is
+				_, err = file.Write(written[:recordSize+recordSize/2])
+				must(t, err)
+				survivor := written[headerSize:recordSize]
+				record := func(offset int) []byte {
+					if offset == 1 {
+						return survivor // appends race for their place in the batch, so it can be any of them
+					}
+					return payload(offset)
+				}
+				l = reopen(t, l)
+				checkLogFunc(t, l, 0, 2, record)
+				appendRecords(t, l, 2, 6)
+				checkLogFunc(t, l, 0, 6, record)
+			})
+		})
+	}
 }
 
 // the old segment is sealed, but the new one can't be created
