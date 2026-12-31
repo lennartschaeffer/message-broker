@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"message-broker/internal/record"
 )
 
 type FsyncPolicy int
@@ -27,7 +29,7 @@ type Config struct {
 	FsyncPolicy FsyncPolicy // will add interval later if time
 }
 
-// a batch stops collecting records once it reaches this size, so it can exceed it by at most one record
+// a batch stops collecting requests once it reaches this size, so it can exceed it by at most one request
 const MaxBatchBytes = 1 << 20
 
 func (c Config) validate() error {
@@ -48,13 +50,15 @@ func (c Config) validate() error {
 	return nil
 }
 
+// one or more records that are written together, same segment and with consecutive offsets
 type appendReq struct{
-	frame []byte
+	frame []byte // encoded records, one after the other
+	recordSizes []int // encoded size of each record in frame
 	done chan result
 }
 
 type result struct{
-	offset int
+	offset int // offset of request's first record
 	err error
 }
 
@@ -76,6 +80,10 @@ var ErrOffsetNotFound = errors.New("offset not found")
 var ErrLogFailed = errors.New("log failed, reopen it to append again")
 
 var ErrClosed = errors.New("log is closed")
+
+var ErrEmptyBatch = errors.New("batch has no records")
+
+var ErrBatchTooLarge = errors.New("batch doesn't fit in a segment")
 
 // closes every segment's files
 func (l *Log) Close() error {
@@ -200,7 +208,7 @@ func (l *Log) writeLoop() {
 		groupBytes := 0
 		for _, br := range l.batch(req) {
 			newSegmentLogSize := l.activeSegment().segmentLogBytes + groupBytes + len(br.frame)
-			// the segment can't fit this record on top of the group, so finish the segment and start a new one
+			// the segment can't fit this request on top of the group, so finish the segment and start a new one
 			if l.failure == nil && newSegmentLogSize > l.cfg.MaxSegmentBytes {
 				l.flushBatch(group)
 				group, groupBytes = nil, 0
@@ -254,16 +262,19 @@ func (l *Log) flushBatch(group []appendReq) {
 		} 
 	} 
 
-	// commit each frame on its own since this is all in-memory work
-	firstOffset := l.nextOffset()
+	// commit each record on its own since this is all in-memory work
+	offset := l.nextOffset()
 	l.segmentMu.Lock()
 	for _, req := range group {
-		seg.commit(len(req.frame), l.cfg.IndexIntervalBytes)
+		for _, size := range req.recordSizes {
+			seg.commit(size, l.cfg.IndexIntervalBytes)
+		}
 	}
 	l.segmentMu.Unlock()
 
-	for i, req := range group {
-		req.done <- result{offset: firstOffset + i}
+	for _, req := range group {
+		req.done <- result{offset: offset}
+		offset += len(req.recordSizes)
 	}
 }
 
@@ -291,14 +302,33 @@ func (l *Log) batch(rq appendReq) ([]appendReq) {
 	return requests
 }
 
-// adds a record to the end of the log and returns its offset.
-// if that fails partway, the files may not match what's in memory anymore, so this and all later
-// appends return errLogFailed until the log is reopened. the failed step is never retried: after a
-// failed fsync the kernel may have dropped the unwritten data, so a second fsync could wrongly succeed
+// adds a record to the end of the log and returns its offset
 func (l *Log) Append(b [] byte) (int, error) {
-	// checked before anything is touched, so this doesn't fail the log
-	if len(b) > l.cfg.MaxPayloadBytes {
-		return 0, errors.New("data exceeds maximum byte size")
+	return l.AppendBatch([][]byte{b})
+}
+
+// adds records to the end of the log with consecutive offsets, and returns the offset of the first one.
+// readers see either all of them or none, but a crash partway through can keep only the first few.
+func (l *Log) AppendBatch(payloads [][]byte) (int, error) {
+	if len(payloads) == 0 {
+		return 0, ErrEmptyBatch
+	}
+	recordSizes := make([]int, len(payloads))
+	totalBytes := 0
+	for i, payload := range payloads {
+		if len(payload) > l.cfg.MaxPayloadBytes {
+			return 0, errors.New("data exceeds maximum byte size")
+		}
+		recordSizes[i] = headerSize + len(payload)
+		totalBytes += recordSizes[i]
+	}
+	if totalBytes > l.cfg.MaxSegmentBytes {
+		return 0, fmt.Errorf("%w: %d bytes, must be at most %d", ErrBatchTooLarge, totalBytes, l.cfg.MaxSegmentBytes)
+	}
+
+	frame := make([]byte, 0, totalBytes)
+	for _, payload := range payloads {
+		frame = record.Append(frame, payload)
 	}
 
 	l.mu.RLock()
@@ -307,7 +337,7 @@ func (l *Log) Append(b [] byte) (int, error) {
 		return 0, ErrClosed
 	}
 	doneCh := make(chan result, 1)
-	req := appendReq{frame: encodeRecord(b), done: doneCh}
+	req := appendReq{frame: frame, recordSizes: recordSizes, done: doneCh}
 	l.appendRequests <- req
 	l.mu.RUnlock()
 	res := <- req.done
