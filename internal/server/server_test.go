@@ -1,7 +1,12 @@
 package server
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	stdlog "log"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +15,7 @@ import (
 	"message-broker/internal/storage"
 )
 
-func startServer(t *testing.T) (addr string, log *storage.Log) {
+func openLog(t *testing.T) *storage.Log {
 	t.Helper()
 	log, err := storage.Open(t.TempDir(), storage.Config{
 		MaxPayloadBytes:    1 << 10,
@@ -23,14 +28,27 @@ func startServer(t *testing.T) (addr string, log *storage.Log) {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { log.Close() })
+	return log
+}
 
+func listen(t *testing.T) net.Listener {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
 	t.Cleanup(func() { listener.Close() })
+	return listener
+}
 
-	go New(log).Serve(listener)
+func startServer(t *testing.T) (addr string, log *storage.Log) {
+	t.Helper()
+	log = openLog(t)
+	listener := listen(t)
+	srv := New(log)
+	t.Cleanup(func() { srv.Close() })
+
+	go srv.Serve(listener)
 	return listener.Addr().String(), log
 }
 
@@ -68,9 +86,13 @@ func send(t *testing.T, conn net.Conn, req protocol.Request) protocol.Response {
 	return resp
 }
 
+func produceRequest(id uint32, body []byte) protocol.Request {
+	return protocol.Request{Type: protocol.Produce, Version: protocol.CurrentVersion, CorrelationID: id, Body: body}
+}
+
 func checkProduce(t *testing.T, conn net.Conn, id uint32, body []byte, wantOffset uint64) {
 	t.Helper()
-	resp := send(t, conn, protocol.Request{Type: protocol.Produce, CorrelationID: id, Body: body})
+	resp := send(t, conn, produceRequest(id, body))
 	if resp.Error != protocol.ErrorNone {
 		t.Fatalf("error code = %d, want none", resp.Error)
 	}
@@ -119,10 +141,11 @@ func TestRejectedRequests(t *testing.T) {
 		req  protocol.Request
 		want protocol.ErrorCode
 	}{
-		{"corrupt second record", protocol.Request{Type: protocol.Produce, Body: corrupt}, protocol.ErrorInvalidRequest},
-		{"incomplete second record", protocol.Request{Type: protocol.Produce, Body: valid[:len(valid)-1]}, protocol.ErrorInvalidRequest},
-		{"no records", protocol.Request{Type: protocol.Produce}, protocol.ErrorInvalidRequest},
-		{"unknown type", protocol.Request{Type: 99}, protocol.ErrorUnknownRequestType},
+		{"corrupt second record", produceRequest(7, corrupt), protocol.ErrorInvalidRequest},
+		{"incomplete second record", produceRequest(7, valid[:len(valid)-1]), protocol.ErrorInvalidRequest},
+		{"no records", produceRequest(7, nil), protocol.ErrorInvalidRequest},
+		{"unknown type", protocol.Request{Type: 99, Version: protocol.CurrentVersion}, protocol.ErrorUnknownRequestType},
+		{"future version", protocol.Request{Type: protocol.Produce, Version: protocol.CurrentVersion + 1, Body: valid}, protocol.ErrorUnsupportedVersion},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -137,4 +160,110 @@ func TestRejectedRequests(t *testing.T) {
 			checkProduce(t, conn, 8, valid, 0)
 		})
 	}
+}
+
+func TestStorageErrorIsLogged(t *testing.T) {
+	log := openLog(t)
+	log.Close()
+
+	var output bytes.Buffer
+	previous := stdlog.Writer()
+	stdlog.SetOutput(&output)
+	defer stdlog.SetOutput(previous)
+
+	_, code := New(log).handleProduce(encodeRecords("a"))
+	if code != protocol.ErrorInternal {
+		t.Errorf("error code = %d, want ErrorInternal", code)
+	}
+	if !strings.Contains(output.String(), storage.ErrClosed.Error()) {
+		t.Errorf("logged %q, want it to contain %q", output.String(), storage.ErrClosed)
+	}
+}
+
+func waitFor[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+func TestCloseDisconnectsIdleClients(t *testing.T) {
+	listener := listen(t)
+	srv := New(openLog(t))
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(listener) }()
+
+	conn := dial(t, listener.Addr().String())
+	checkProduce(t, conn, 1, encodeRecords("a"), 0)
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- srv.Close() }()
+	if err := waitFor(t, "Close", closeErr); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if err := waitFor(t, "Serve", serveErr); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Serve returned %v, want net.ErrClosed", err)
+	}
+	if _, err := protocol.ReadResponse(conn); err != io.EOF {
+		t.Errorf("idle client: err = %v, want io.EOF", err)
+	}
+	if err := srv.Serve(listen(t)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Serve after Close returned %v, want net.ErrClosed", err)
+	}
+}
+
+func TestCloseWaitsForRequestInProgress(t *testing.T) {
+	srv := New(openLog(t))
+	// a pipe has no buffer, so the server can't finish until the response is read
+	client, conn := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	srv.addConn(conn)
+	go srv.serveConn(conn)
+
+	if err := protocol.WriteRequest(client, produceRequest(1, encodeRecords("a"))); err != nil {
+		t.Fatalf("WriteRequest: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- srv.Close() }()
+
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the response was sent")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	resp, err := protocol.ReadResponse(client)
+	if err != nil || resp.Error != protocol.ErrorNone {
+		t.Errorf("response = %+v, %v, want success", resp, err)
+	}
+	waitFor(t, "Close", closed)
+}
+
+// fails the first Accept
+type flakyListener struct {
+	net.Listener
+	failed bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if !l.failed {
+		l.failed = true
+		return nil, errors.New("too many open files")
+	}
+	return l.Listener.Accept()
+}
+
+func TestServeSurvivesFailedAccept(t *testing.T) {
+	listener := listen(t)
+	srv := New(openLog(t))
+	t.Cleanup(func() { srv.Close() })
+	go srv.Serve(&flakyListener{Listener: listener})
+
+	conn := dial(t, listener.Addr().String())
+	checkProduce(t, conn, 1, encodeRecords("a"), 0)
 }
