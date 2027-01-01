@@ -4,20 +4,30 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"message-broker/internal/client"
 	"os"
 	"sync"
 	"time"
 
-	"message-broker/internal/client"
+	"github.com/HdrHistogram/hdrhistogram-go"
 )
 
-const requestTimeout = 10 * time.Second
+const (
+	requestTimeout     = 10 * time.Second
+	minLatency         = time.Microsecond
+	maxLatency         = 2 * requestTimeout
+	significantFigures = 3
+)
 
 type result struct {
 	requests  int // successful only
 	errors    int
-	latencies []time.Duration
-	err       error // what stopped the worker early, if anything
+	latencies *hdrhistogram.Histogram // in nanoseconds
+	err       error                   // what stopped the worker early, if anything
+}
+
+func newHistogram() *hdrhistogram.Histogram {
+	return hdrhistogram.New(int64(minLatency), int64(maxLatency), significantFigures)
 }
 
 type config struct {
@@ -54,14 +64,12 @@ func run() error {
 	res := combine(results)
 
 	fmt.Printf("requests: %d, errors: %d\n", res.requests, res.errors)
-	if len(res.latencies) > 0 {
-		var total time.Duration
-		for _, d := range res.latencies {
-			total += d
-		}
-		avg := total / time.Duration(len(res.latencies))
-		fmt.Println("average latency:", avg)
-	}
+	avg := time.Duration(res.latencies.Mean())
+	fmt.Println("average latency:", avg)
+	fmt.Println("p50 latency:", time.Duration(res.latencies.ValueAtPercentile(50.0)))
+	fmt.Println("p99 latency:", time.Duration(res.latencies.ValueAtPercentile(99.0)))
+	fmt.Println("p999 latency:", time.Duration(res.latencies.ValueAtPercentile(99.9)))
+	fmt.Println("max latency:", time.Duration(res.latencies.Max()))
 	return res.err
 }
 
@@ -69,7 +77,7 @@ func run() error {
 func dialAll(addr string, conns int) ([]*client.Client, error) {
 	var clients []*client.Client
 	for range conns {
-		c, err := client.Dial(addr, 0)
+		c, err := client.Dial(addr, requestTimeout)
 		if err != nil {
 			closeAll(clients)
 			return nil, err
@@ -88,7 +96,6 @@ func closeAll(clients []*client.Client) {
 // runs one worker per client and waits for all of them
 func runWorkers(clients []*client.Client, payloads [][]byte, end time.Time) []result {
 	results := make([]result, len(clients))
-	// TODO
 	var wg sync.WaitGroup
 	for i, cl := range clients {
 		wg.Go(func() {
@@ -102,11 +109,13 @@ func runWorkers(clients []*client.Client, payloads [][]byte, end time.Time) []re
 }
 
 func combine(results []result) result {
-	var total result
+	total := result{latencies: newHistogram()}
 	for _, res := range results {
 		total.requests += res.requests
 		total.errors += res.errors
-		total.latencies = append(total.latencies, res.latencies...)
+		if dropped := total.latencies.Merge(res.latencies); dropped > 0 {
+			total.err = errors.New("dropped latencies while merging")
+		}
 		if total.err == nil {
 			total.err = res.err
 		}
@@ -155,7 +164,7 @@ func makePayloads(records, size int) [][]byte {
 
 // sends one request at a time until end
 func runWorker(c *client.Client, payloads [][]byte, end time.Time) result {
-	var res result
+	res := result{latencies: newHistogram()}
 	for {
 		startTime := time.Now()
 		if startTime.After(end) {
@@ -175,7 +184,11 @@ func runWorker(c *client.Client, payloads [][]byte, end time.Time) result {
 
 		}
 		res.requests++
-		res.latencies = append(res.latencies, timeTaken)
+		if err := res.latencies.RecordValue(timeTaken.Nanoseconds()); err != nil {
+			res.err = err
+			return res
+		}
+
 	}
 	return res
 }
