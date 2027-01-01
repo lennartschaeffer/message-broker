@@ -56,9 +56,8 @@ func TestFetch(t *testing.T) {
 	if _, _, err := c.Fetch(0, -1); err == nil {
 		t.Error("negative maxBytes: want an error")
 	}
-	if _, _, err := c.Fetch(4, 1000); err == nil {
-		t.Error("past the high watermark: want an error")
-	}
+	_, _, err := c.Fetch(4, 1000) // past the high watermark
+	checkBrokerError(t, err, protocol.ErrorOffsetOutOfRange)
 	checkProduce(t, c, 3, "d") // the connection is still fine
 }
 

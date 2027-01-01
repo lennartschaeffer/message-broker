@@ -20,6 +20,15 @@ type Client struct {
 	broken error // set once the connection can't be trusted any more
 }
 
+// the broker answered, but with an error. the connection is still fine
+type BrokerError struct {
+	Code protocol.ErrorCode
+}
+
+func (e BrokerError) Error() string {
+	return fmt.Sprintf("broker returned error code %d", e.Code)
+}
+
 // timeout applies to connecting, and to each request. 0 means no timeout
 func Dial(addr string, timeout time.Duration) (*Client, error) {
 	conn, err := net.DialTimeout("tcp", addr, timeout)
@@ -138,7 +147,7 @@ func (c *Client) roundTrip(requestType protocol.RequestType, body []byte) (proto
 		return c.fail(fmt.Errorf("correlation ID is %d, want %d", res.CorrelationID, req.CorrelationID))
 	}
 	if res.Error != protocol.ErrorNone {
-		return protocol.Response{}, fmt.Errorf("broker returned error code %d", res.Error)
+		return protocol.Response{}, BrokerError{Code: res.Error}
 	}
 	return res, nil
 }

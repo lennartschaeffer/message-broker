@@ -63,6 +63,18 @@ func checkProduce(t *testing.T, c *Client, wantOffset int, payloads ...string) {
 	}
 }
 
+func checkBrokerError(t *testing.T, err error, want protocol.ErrorCode) {
+	t.Helper()
+	var brokerErr BrokerError
+	if !errors.As(err, &brokerErr) {
+		t.Errorf("err = %v, want a BrokerError", err)
+		return
+	}
+	if brokerErr.Code != want {
+		t.Errorf("code = %d, want %d", brokerErr.Code, want)
+	}
+}
+
 func TestProduce(t *testing.T) {
 	c, log := startBroker(t)
 	checkProduce(t, c, 0, "a", "b")
@@ -79,9 +91,9 @@ func TestProduce(t *testing.T) {
 // the connection is still fine after these
 func TestRejectedProduce(t *testing.T) {
 	c, _ := startBroker(t)
-	if _, err := c.Produce(nil); err == nil {
-		t.Error("empty batch: want an error")
-	}
+	_, err := c.Produce(nil)
+	checkBrokerError(t, err, protocol.ErrorInvalidRequest)
+
 	tooLarge := make([]byte, protocol.MaxFrameBytes)
 	if _, err := c.Produce([][]byte{tooLarge}); !errors.Is(err, protocol.ErrInvalidFrameSize) {
 		t.Errorf("batch larger than a frame: err = %v, want ErrInvalidFrameSize", err)
