@@ -49,3 +49,15 @@ median of 5 runs, taken separately for each column:
 - throughput now grows with the number of writers, since they share fsyncs. a single writer has nobody to share with, so it stays the same
 - latency barely changes between 8 and 64 writers (p50 at 64 writers went from 221 ms to 7.8 ms). it's about two fsyncs: an append usually arrives while one is running, waits for it, and then goes into the next one
 - the speedup is about half the number of writers, probably for the same reason: while one half is being synced, the other half is queueing for the next batch
+
+### load test results (2027-01-01)
+
+- whole broker: loadgen -> client -> TCP -> server -> log, with group commit and an fsync per batch
+- 1 KiB records, 1 record per request. each connection waits for its reply before sending the next request
+- `go run ./cmd/loadgen -conns 64 -duration 5s`, one run per row, no warmup
+
+| conns | requests/s | vs 1 conn | avg latency (ms) |
+| ----- | ---------- | --------- | ---------------- |
+| 1     | 286        | 1.0x      | 3.50             |
+| 8     | 1255       | 4.4x      | 6.37             |
+| 64    | 8798       | 31x       | 7.28             |
