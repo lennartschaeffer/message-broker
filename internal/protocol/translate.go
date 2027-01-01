@@ -11,8 +11,8 @@ const MaxFrameBytes = 4 << 20
 
 const (
 	sizeBytes           = 4
-	requestHeaderBytes  = 1 + 1 + 4 
-	responseHeaderBytes = 4 + 2    
+	requestHeaderBytes  = 1 + 1 + 4
+	responseHeaderBytes = 4 + 2
 )
 
 var ErrInvalidFrameSize = errors.New("invalid frame size")
@@ -37,12 +37,12 @@ const (
 
 const CurrentVersion uint8 = 1
 
-//	request:  [size u32][type u8][version u8][correlationID u32][body]
-//	response: [size u32][correlationID u32][error u16][body]
+// request:  [size u32][type u8][version u8][correlationID u32][body]
+// response: [size u32][correlationID u32][error u16][body]
 type Request struct {
 	Type          RequestType
 	Version       uint8
-	CorrelationID uint32 
+	CorrelationID uint32
 	Body          []byte
 }
 

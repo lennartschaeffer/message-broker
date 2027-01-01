@@ -22,11 +22,11 @@ const (
 )
 
 type Server struct {
-	log *storage.Log
-	mu       sync.Mutex 
-	closed   bool
-	listener net.Listener
-	conns    map[net.Conn]struct{}
+	log       *storage.Log
+	mu        sync.Mutex
+	closed    bool
+	listener  net.Listener
+	conns     map[net.Conn]struct{}
 	connsDone sync.WaitGroup
 }
 
@@ -164,7 +164,7 @@ func (s *Server) handle(req protocol.Request) protocol.Response {
 // returns an encoded ProduceResponse, or an error code and no body
 func (s *Server) handleProduce(body []byte) ([]byte, protocol.ErrorCode) {
 	var batch [][]byte
-	for len(body) > 0{
+	for len(body) > 0 {
 		payload, rest, err := record.Decode(body)
 		if err != nil {
 			return nil, protocol.ErrorInvalidRequest

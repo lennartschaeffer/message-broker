@@ -10,14 +10,14 @@ import (
 var ErrInvalidBody = errors.New("invalid body")
 
 /*
-	fetch req: [offset u64] [maxBytes u32]
-	fetch res: [baseOffset u64] [highWatermakr u64] records
-	prod req: records
-	prod res: [baseOffset u64]
+fetch req: [offset u64] [maxBytes u32]
+fetch res: [baseOffset u64] [highWatermakr u64] records
+prod req: records
+prod res: [baseOffset u64]
 */
 const (
-	produceResponseBytes     = 8     
-	fetchRequestBytes        = 8 + 4 
+	produceResponseBytes     = 8
+	fetchRequestBytes        = 8 + 4
 	fetchResponseHeaderBytes = 8 + 8
 )
 
@@ -25,7 +25,7 @@ const (
 const MaxFetchRecordBytes = MaxFrameBytes - responseHeaderBytes - fetchResponseHeaderBytes
 
 type ProduceResponse struct {
-	BaseOffset uint64 
+	BaseOffset uint64
 }
 
 type FetchRequest struct {
@@ -34,7 +34,7 @@ type FetchRequest struct {
 }
 
 type FetchResponse struct {
-	BaseOffset    uint64 
+	BaseOffset    uint64
 	HighWatermark uint64 // next offset to be written
 	Records       []byte
 }

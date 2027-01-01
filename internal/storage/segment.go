@@ -13,13 +13,13 @@ import (
 )
 
 type Segment struct {
-	baseOffset int
-	log *os.File
-	index *os.File
-	indexMm []byte
-	lastIndexedPos int // position in the log of the last indexed record, only used while the segment is active
-	indexEntries int // number of real entries in the index, the rest of an active index is preallocated zeros
-	segmentLogBytes int // bytes in the log file, so also the position of the next record
+	baseOffset        int
+	log               *os.File
+	index             *os.File
+	indexMm           []byte
+	lastIndexedPos    int // position in the log of the last indexed record, only used while the segment is active
+	indexEntries      int // number of real entries in the index, the rest of an active index is preallocated zeros
+	segmentLogBytes   int // bytes in the log file, so also the position of the next record
 	segmentLogEntries int // number of records in segment
 }
 
@@ -31,14 +31,24 @@ func (s *Segment) Close() error {
 // unmaps before truncating, since touching mapped pages past the end of the file crashes with SIGBUS
 func (s *Segment) seal() error {
 	// recovery only repairs the last segment, so all records have to be on disk before a new one is added
-	if err := s.log.Sync(); err != nil { return err }
+	if err := s.log.Sync(); err != nil {
+		return err
+	}
 
-	if err := unix.Msync(s.indexMm, unix.MS_SYNC); err != nil { return err }
-	if err := s.unmapIndex(); err != nil { return err }
+	if err := unix.Msync(s.indexMm, unix.MS_SYNC); err != nil {
+		return err
+	}
+	if err := s.unmapIndex(); err != nil {
+		return err
+	}
 
 	indexSize := s.indexEntries * indexEntrySize
-	if err := s.index.Truncate(int64(indexSize)); err != nil { return err }
-	if err := s.index.Sync(); err != nil { return err } // persists the new size
+	if err := s.index.Truncate(int64(indexSize)); err != nil {
+		return err
+	}
+	if err := s.index.Sync(); err != nil {
+		return err
+	} // persists the new size
 
 	var err error
 	s.indexMm, err = mmapIndex(s.index, indexSize, unix.PROT_READ)
@@ -46,7 +56,7 @@ func (s *Segment) seal() error {
 }
 
 func (seg *Segment) write(frame []byte) error {
-	_, err := seg.log.Write(frame); 
+	_, err := seg.log.Write(frame)
 	return err
 }
 
@@ -58,8 +68,8 @@ func (seg *Segment) sync() error {
 // the caller has to hold the segment lock
 func (seg *Segment) commit(frameBytes int, indexIntervalBytes int) {
 	if shouldIndex(seg.segmentLogBytes, seg.lastIndexedPos, indexIntervalBytes) {
-		relativeOffsetBytes := make([] byte, 4)
-		bytePosition := make([] byte, 4)
+		relativeOffsetBytes := make([]byte, 4)
+		bytePosition := make([]byte, 4)
 		relativeOffset := seg.segmentLogEntries // store the relative offset so that we need less bytes per record
 		binary.BigEndian.PutUint32(relativeOffsetBytes, uint32(relativeOffset))
 		binary.BigEndian.PutUint32(bytePosition, uint32(seg.segmentLogBytes))
@@ -77,14 +87,20 @@ func (seg *Segment) commit(frameBytes int, indexIntervalBytes int) {
 // returns the record at relativeOffset, which has to exist in this segment
 func (s *Segment) read(relativeOffset int) ([]byte, error) {
 	current, pos, err := s.lookup(relativeOffset)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 
 	// go to the closest record in the log file, iterate until we reached the right offset
 	for {
 		data, err := readSegmentRecord(pos, s.log)
-		if err != nil { return nil, err }
+		if err != nil {
+			return nil, err
+		}
 
-		if current == relativeOffset { return data, nil }
+		if current == relativeOffset {
+			return data, nil
+		}
 
 		current++
 		pos += headerSize + len(data)
@@ -95,11 +111,15 @@ func (s *Segment) read(relativeOffset int) ([]byte, error) {
 // relativeOffset has to exist in this segment
 func (s *Segment) findBatch(relativeOffset, maxBytes int) (pos, size int, err error) {
 	current, pos, err := s.lookup(relativeOffset)
-	if err != nil { return 0, 0, err }
+	if err != nil {
+		return 0, 0, err
+	}
 
 	header := make([]byte, headerSize)
 	for {
-		if err := readFullAt(s.log, header, pos); err != nil { return 0, 0, err }
+		if err := readFullAt(s.log, header, pos); err != nil {
+			return 0, 0, err
+		}
 		recordBytes := headerSize + int(record.PayloadBytes(header))
 		// the file can be longer than this, but anything after it isn't committed
 		bytesLeft := s.segmentLogBytes - pos
@@ -130,7 +150,7 @@ func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {
 		log.Close()
 		return nil, err
 	}
-	index, err := os.OpenFile(l.indexPath(baseOffset), os.O_RDWR | os.O_CREATE, 0644)
+	index, err := os.OpenFile(l.indexPath(baseOffset), os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		log.Close()
 		return nil, err
@@ -148,10 +168,12 @@ func (l *Log) openSegment(baseOffset int, active bool) (*Segment, error) {
 // opens all segments, with the last one as the active one. the other arguments describe that last segment.
 // if it fails, the caller has to close the segments that were already opened
 func (l *Log) openSegments(baseOffsets []int, logEntries int, indexEntries int, lastIndexedPos int) error {
-	last := len(baseOffsets)-1
+	last := len(baseOffsets) - 1
 	for i, baseOffset := range baseOffsets {
 		seg, err := l.openSegment(baseOffset, i == last)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		if i == last {
 			seg.segmentLogEntries = logEntries
 			seg.indexEntries = indexEntries

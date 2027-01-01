@@ -9,12 +9,18 @@ import (
 // rebuilds a sealed segment's index if it's missing
 func (l *Log) repairSealedSegment(baseOffset int) error {
 	_, err := os.Stat(l.indexPath(baseOffset))
-	if err == nil { return nil }
-	if !errors.Is(err, os.ErrNotExist) { return err }
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 
 	segmentPath := l.segmentPath(baseOffset)
 	bytePositions, validBytes, size, err := scanSegment(segmentPath)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	// only the last segment can have a torn write
 	if validBytes != size {
 		return fmt.Errorf("%w in %s at byte %d", errCorrupt, segmentPath, validBytes)
@@ -28,13 +34,19 @@ func (l *Log) repairSealedSegment(baseOffset int) error {
 func (l *Log) repairLastSegment(baseOffset int) (logEntries int, indexEntries int, lastIndexedPos int, err error) {
 	segmentPath := l.segmentPath(baseOffset)
 	bytePositions, validBytes, size, err := scanSegment(segmentPath)
-	if err != nil { return 0, 0, 0, err }
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	if validBytes != size {
-		if err := os.Truncate(segmentPath, int64(validBytes)); err != nil { return 0, 0, 0, err }
+		if err := os.Truncate(segmentPath, int64(validBytes)); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 	// if the process was killed between write and sync, the scan may have read records that are only in the
 	// page cache. sync them (and the truncate) before anyone can read them.
-	if err := syncPath(segmentPath); err != nil { return 0, 0, 0, err }
+	if err := syncPath(segmentPath); err != nil {
+		return 0, 0, 0, err
+	}
 
 	indexEntries, lastIndexedPos, err = l.rebuildIndex(baseOffset, bytePositions)
 	return len(bytePositions), indexEntries, lastIndexedPos, err

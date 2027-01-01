@@ -18,15 +18,15 @@ type FsyncPolicy int
 
 const (
 	FsyncBatch FsyncPolicy = iota // fsync every batch before replying, default
-	FsyncNone // leave flushing to the OS
+	FsyncNone                     // leave flushing to the OS
 )
 
 type Config struct {
-	MaxPayloadBytes int
-	MaxSegmentBytes int
-	MaxLogBytes int
-	IndexIntervalBytes int // minimum distance in the log between two indexed records
-	FsyncPolicy FsyncPolicy // will add interval later if time
+	MaxPayloadBytes    int
+	MaxSegmentBytes    int
+	MaxLogBytes        int
+	IndexIntervalBytes int         // minimum distance in the log between two indexed records
+	FsyncPolicy        FsyncPolicy // will add interval later if time
 }
 
 // a batch stops collecting requests once it reaches this size, so it can exceed it by at most one request
@@ -51,28 +51,28 @@ func (c Config) validate() error {
 }
 
 // one or more records that are written together, same segment and with consecutive offsets
-type appendReq struct{
-	frame []byte // encoded records, one after the other
-	recordSizes []int // encoded size of each record in frame
-	done chan result
+type appendReq struct {
+	frame       []byte // encoded records, one after the other
+	recordSizes []int  // encoded size of each record in frame
+	done        chan result
 }
 
-type result struct{
+type result struct {
 	offset int // offset of request's first record
-	err error
+	err    error
 }
 
-type Log struct{
-	dir string
-	cfg Config
-	segments []*Segment
-	failure error // set by the first failed append, after which all appends are rejected
-	writerDone chan struct{}
+type Log struct {
+	dir            string
+	cfg            Config
+	segments       []*Segment
+	failure        error // set by the first failed append, after which all appends are rejected
+	writerDone     chan struct{}
 	appendRequests chan appendReq
-	mu sync.RWMutex
-	segmentMu sync.RWMutex
-	closed bool
-	lock *os.File // closing it releases the lock
+	mu             sync.RWMutex
+	segmentMu      sync.RWMutex
+	closed         bool
+	lock           *os.File // closing it releases the lock
 }
 
 var ErrAlreadyOpen = errors.New("log is already open")
@@ -95,7 +95,10 @@ func (l *Log) MaxPayloadBytes() int { return l.cfg.MaxPayloadBytes }
 // closes every segment's files and releases the lock
 func (l *Log) Close() error {
 	l.mu.Lock()
-	if l.closed { l.mu.Unlock(); return nil }
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
 	l.closed = true
 	close(l.appendRequests)
 	l.mu.Unlock()
@@ -125,7 +128,7 @@ func (l *Log) closeSegments() error {
 }
 
 func (l *Log) segmentDir() string { return filepath.Join(l.dir, "segments") }
-func (l *Log) indexDir() string { return filepath.Join(l.dir, "indexes") }
+func (l *Log) indexDir() string   { return filepath.Join(l.dir, "indexes") }
 
 // a segment and its index always share the same base name, derived from the base offset
 func (l *Log) segmentPath(baseOffset int) string {
@@ -148,21 +151,29 @@ func (l *Log) nextOffset() int {
 
 // opens the log stored in dir, creating it if it doesn't exist, and recovers from any earlier crash
 func Open(dir string, cfg Config) (*Log, error) {
-	if err := cfg.validate(); err != nil { return nil, err }
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 
 	l := &Log{
-		dir: dir,
-		cfg: cfg,
-		writerDone: make(chan struct{}),
+		dir:            dir,
+		cfg:            cfg,
+		writerDone:     make(chan struct{}),
 		appendRequests: make(chan appendReq),
 	}
 
-	if err := os.MkdirAll(l.segmentDir(), 0755); err != nil { return nil, err }
-	if err := os.MkdirAll(l.indexDir(), 0755); err != nil { return nil, err }
+	if err := os.MkdirAll(l.segmentDir(), 0755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(l.indexDir(), 0755); err != nil {
+		return nil, err
+	}
 
 	// recovery would truncate records that another broker is still writing
 	lock, err := lockFile(filepath.Join(dir, "lock"))
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	l.lock = lock
 
 	if err := l.loadSegments(); err != nil {
@@ -178,18 +189,24 @@ func Open(dir string, cfg Config) (*Log, error) {
 // repairs and opens the segments on disk, or creates the first one. the directory has to be locked
 func (l *Log) loadSegments() error {
 	baseOffsets, err := l.listBaseOffsets()
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 
 	if len(baseOffsets) == 0 {
 		return l.addSegment(0)
 	}
 
-	last := len(baseOffsets)-1
+	last := len(baseOffsets) - 1
 	for _, baseOffset := range baseOffsets[:last] {
-		if err := l.repairSealedSegment(baseOffset); err != nil { return err }
+		if err := l.repairSealedSegment(baseOffset); err != nil {
+			return err
+		}
 	}
 	logEntries, indexEntries, lastIndexedPos, err := l.repairLastSegment(baseOffsets[last])
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 
 	// all indexes are in place now, so the files can be opened
 	if err := l.openSegments(baseOffsets, logEntries, indexEntries, lastIndexedPos); err != nil {
@@ -203,7 +220,9 @@ func (l *Log) loadSegments() error {
 func (l *Log) listBaseOffsets() ([]int, error) {
 	// ReadDir sorts by name, which is also sorted by offset since the names are zero padded
 	segmentEntries, err := os.ReadDir(l.segmentDir())
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 
 	var baseOffsets []int
 	for _, entry := range segmentEntries {
@@ -224,8 +243,8 @@ func (l *Log) listBaseOffsets() ([]int, error) {
 func (l *Log) writeLoop() {
 	defer close(l.writerDone) // tells Close we're finished
 
-    for req := range l.appendRequests {
-		var group []appendReq 
+	for req := range l.appendRequests {
+		var group []appendReq
 		groupBytes := 0
 		for _, br := range l.batch(req) {
 			newSegmentLogSize := l.activeSegment().segmentLogBytes + groupBytes + len(br.frame)
@@ -251,13 +270,15 @@ func (l *Log) writeLoop() {
 			groupBytes += len(br.frame)
 		}
 		l.flushBatch(group)
-    }
+	}
 }
 
 // writes the group to the active segment with a single fsync, then replies to every caller in it.
 // if the write fails, nothing is committed and the log is marked as failed
 func (l *Log) flushBatch(group []appendReq) {
-	if len(group) == 0 { return }
+	if len(group) == 0 {
+		return
+	}
 
 	var groupBytes []byte
 	for _, req := range group {
@@ -272,7 +293,7 @@ func (l *Log) flushBatch(group []appendReq) {
 		}
 		return
 	}
-	
+
 	if l.cfg.FsyncPolicy == FsyncBatch {
 		if err := seg.sync(); err != nil { // only fsync on batch
 			l.failure = fmt.Errorf("%w: %w", ErrLogFailed, err)
@@ -280,8 +301,8 @@ func (l *Log) flushBatch(group []appendReq) {
 				req.done <- result{err: l.failure}
 			}
 			return
-		} 
-	} 
+		}
+	}
 
 	// commit each record on its own since this is all in-memory work
 	offset := l.nextOffset()
@@ -300,21 +321,23 @@ func (l *Log) flushBatch(group []appendReq) {
 }
 
 // drains the appendRequests channel while we can fit more messages in our batch
-func (l *Log) batch(rq appendReq) ([]appendReq) {
+func (l *Log) batch(rq appendReq) []appendReq {
 	totalBytes := len(rq.frame)
 	var requests []appendReq
 	requests = append(requests, rq)
 
 	for totalBytes < MaxBatchBytes {
 		select {
-			case newReq,ok := <- l.appendRequests: {
+		case newReq, ok := <-l.appendRequests:
+			{
 				if !ok {
 					return requests
 				}
 				requests = append(requests, newReq)
 				totalBytes += len(newReq.frame)
 			}
-			default: {
+		default:
+			{
 				return requests
 			}
 		}
@@ -324,7 +347,7 @@ func (l *Log) batch(rq appendReq) ([]appendReq) {
 }
 
 // adds a record to the end of the log and returns its offset
-func (l *Log) Append(b [] byte) (int, error) {
+func (l *Log) Append(b []byte) (int, error) {
 	return l.AppendBatch([][]byte{b})
 }
 
@@ -361,7 +384,7 @@ func (l *Log) AppendBatch(payloads [][]byte) (int, error) {
 	req := appendReq{frame: frame, recordSizes: recordSizes, done: doneCh}
 	l.appendRequests <- req
 	l.mu.RUnlock()
-	res := <- req.done
+	res := <-req.done
 
 	return res.offset, res.err
 }
@@ -376,10 +399,12 @@ func (l *Log) rollAndRetain() error {
 }
 
 // delete oldest segments as long as the rest still puts us above / on the size limit
-func (l *Log) enforceRetention() (error) {
+func (l *Log) enforceRetention() error {
 	totalSize := 0
-	for _, seg := range l.segments { totalSize += seg.segmentLogBytes }
-	for len(l.segments) > 1 && totalSize - l.segments[0].segmentLogBytes >= l.cfg.MaxLogBytes {
+	for _, seg := range l.segments {
+		totalSize += seg.segmentLogBytes
+	}
+	for len(l.segments) > 1 && totalSize-l.segments[0].segmentLogBytes >= l.cfg.MaxLogBytes {
 		firstLog := l.segments[0]
 		totalSize -= firstLog.segmentLogBytes
 		l.segments = slices.Delete(l.segments, 0, 1)
@@ -402,7 +427,7 @@ func (l *Log) enforceRetention() (error) {
 	return nil
 }
 
-func (l *Log) roll() (error) {
+func (l *Log) roll() error {
 	offset := l.nextOffset()
 	seg := l.activeSegment()
 	// seal before adding the new segment: after a crash in between, this is still the last segment,
@@ -441,7 +466,9 @@ func (l *Log) Read(offset int) ([]byte, error) {
 	}
 
 	seg, err := l.findSegment(offset)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 
 	relativeOffset := offset - seg.baseOffset
 
@@ -463,13 +490,19 @@ func (l *Log) ReadBatch(offset, maxBytes int) (records []byte, highWatermark int
 	}
 
 	seg, err := l.findSegment(offset)
-	if err != nil { return nil, 0, err }
+	if err != nil {
+		return nil, 0, err
+	}
 
 	relativeOffset := offset - seg.baseOffset
 	pos, size, err := seg.findBatch(relativeOffset, maxBytes)
-	if err != nil { return nil, 0, err }
+	if err != nil {
+		return nil, 0, err
+	}
 
 	records = make([]byte, size)
-	if err := readFullAt(seg.log, records, pos); err != nil { return nil, 0, err }
+	if err := readFullAt(seg.log, records, pos); err != nil {
+		return nil, 0, err
+	}
 	return records, highWatermark, nil
 }

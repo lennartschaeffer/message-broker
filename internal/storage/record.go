@@ -33,7 +33,7 @@ func readSegmentRecord(byteOffset int, segmentFp *os.File) ([]byte, error) {
 	n := int64(record.PayloadBytes(header))
 	// checked against the file and not MaxPayloadBytes, since lowering that
 	// would make recovery truncate valid records that were written before
-	if n > bytesLeft - int64(headerSize) {
+	if n > bytesLeft-int64(headerSize) {
 		return nil, fmt.Errorf("%w: length runs past the end of the file", errCorrupt)
 	}
 

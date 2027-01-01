@@ -25,7 +25,7 @@ func Append(dst, payload []byte) []byte {
 	return dst
 }
 
-// returns the payload size 
+// returns the payload size
 func PayloadBytes(header []byte) uint32 {
 	return binary.BigEndian.Uint32(header[4:])
 }

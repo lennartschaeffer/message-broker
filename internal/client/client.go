@@ -15,9 +15,9 @@ import (
 type Client struct {
 	conn    net.Conn
 	timeout time.Duration
-	mu     sync.Mutex // held for a whole round trip
-	nextID uint32
-	broken error // set once the connection can't be trusted any more
+	mu      sync.Mutex // held for a whole round trip
+	nextID  uint32
+	broken  error // set once the connection can't be trusted any more
 }
 
 // the broker answered, but with an error. the connection is still fine
