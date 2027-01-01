@@ -33,7 +33,10 @@ func startBroker(t *testing.T) (*Client, *storage.Log) {
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
-	srv := server.New(log)
+	srv, err := server.New(log)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
 	go srv.Serve(listener)
 	t.Cleanup(func() {
 		srv.Close()

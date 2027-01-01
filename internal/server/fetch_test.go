@@ -80,7 +80,7 @@ func TestFetchFitsInFrame(t *testing.T) {
 		}
 	}
 
-	resp := New(log).handle(fetchRequest(0, math.MaxUint32))
+	resp := newServer(t, log).handle(fetchRequest(0, math.MaxUint32))
 	var frame bytes.Buffer
 	if err := protocol.WriteResponse(&frame, resp); err != nil {
 		t.Fatalf("WriteResponse: %v", err)
