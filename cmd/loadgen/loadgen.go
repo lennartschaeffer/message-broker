@@ -59,17 +59,33 @@ func run() error {
 	defer closeAll(clients)
 
 	payloads := makePayloads(cfg.records, cfg.recordSize)
-	end := time.Now().Add(cfg.duration)
-	results := runWorkers(clients, payloads, end)
+	warmupEnd := time.Now().Add(cfg.warmup)
+	end := warmupEnd.Add(cfg.duration)
+	results := runWorkers(clients, payloads, warmupEnd, end)
+	elapsed := time.Since(warmupEnd)
 	res := combine(results)
 
 	fmt.Printf("requests: %d, errors: %d\n", res.requests, res.errors)
+	if res.requests == 0 {
+		return res.err
+	}
+
 	avg := time.Duration(res.latencies.Mean())
 	fmt.Println("average latency:", avg)
 	fmt.Println("p50 latency:", time.Duration(res.latencies.ValueAtPercentile(50.0)))
 	fmt.Println("p99 latency:", time.Duration(res.latencies.ValueAtPercentile(99.0)))
 	fmt.Println("p999 latency:", time.Duration(res.latencies.ValueAtPercentile(99.9)))
 	fmt.Println("max latency:", time.Duration(res.latencies.Max()))
+
+	messages := cfg.records * res.requests
+	bytesSent := messages * cfg.recordSize
+	secondsElapsed := elapsed.Seconds()
+	msgsPerS := float64(messages) / secondsElapsed
+	mbPerS := float64(bytesSent) / 1e6 / secondsElapsed
+	fmt.Println("messages sent:", messages)
+	fmt.Printf("msgs/s: %.0f\n", msgsPerS)
+	fmt.Printf("MB/s: %.2f\n", mbPerS)
+	fmt.Printf("elapsed: %.2fs\n", secondsElapsed)
 	return res.err
 }
 
@@ -94,13 +110,13 @@ func closeAll(clients []*client.Client) {
 }
 
 // runs one worker per client and waits for all of them
-func runWorkers(clients []*client.Client, payloads [][]byte, end time.Time) []result {
+func runWorkers(clients []*client.Client, payloads [][]byte, warmupEnd, end time.Time) []result {
 	results := make([]result, len(clients))
 	var wg sync.WaitGroup
 	for i, cl := range clients {
 		wg.Go(func() {
 			// runs in its own goroutine
-			res := runWorker(cl, payloads, end)
+			res := runWorker(cl, payloads, warmupEnd, end)
 			results[i] = res
 		})
 	}
@@ -162,8 +178,8 @@ func makePayloads(records, size int) [][]byte {
 	return res
 }
 
-// sends one request at a time until end
-func runWorker(c *client.Client, payloads [][]byte, end time.Time) result {
+// sends one request at a time until end, only recording those that start after the warmup
+func runWorker(c *client.Client, payloads [][]byte, warmupEnd, end time.Time) result {
 	res := result{latencies: newHistogram()}
 	for {
 		startTime := time.Now()
@@ -172,6 +188,13 @@ func runWorker(c *client.Client, payloads [][]byte, end time.Time) result {
 		}
 		_, err := c.Produce(payloads)
 		timeTaken := time.Since(startTime)
+		if startTime.Before(warmupEnd) {
+			if err != nil && !errors.As(err, &client.BrokerError{}) {
+				res.err = err
+				return res
+			}
+			continue
+		}
 		if err != nil {
 			if errors.As(err, &client.BrokerError{}) {
 				res.errors++
