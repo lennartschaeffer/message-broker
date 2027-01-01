@@ -50,7 +50,8 @@ func (c *Client) Close() error {
 	return err
 }
 
-// returns the offset of the first payload
+// returns the offset of the first payload.
+// after an error the payloads may still have been written, so retrying can duplicate them
 func (c *Client) Produce(payloads [][]byte) (int, error) {
 	var body []byte
 	for _, payload := range payloads {
@@ -87,6 +88,9 @@ func (c *Client) Fetch(offset, maxBytes int) (payloads [][]byte, highWatermark i
 	fetched, err := protocol.DecodeFetchResponse(res.Body)
 	if err != nil {
 		return nil, 0, err
+	}
+	if fetched.BaseOffset != req.Offset {
+		return nil, 0, fmt.Errorf("response starts at offset %d, want %d", fetched.BaseOffset, req.Offset)
 	}
 	highWatermark = int(fetched.HighWatermark)
 

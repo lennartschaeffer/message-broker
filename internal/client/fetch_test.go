@@ -111,6 +111,19 @@ func fetchFrom(t *testing.T, records []byte) ([][]byte, error) {
 	return payloads, err
 }
 
+func TestFetchWrongBaseOffset(t *testing.T) {
+	c := startFakeBroker(t, 2*time.Second, func(broker net.Conn, req protocol.Request) {
+		records := record.Append(nil, []byte("a"))
+		body := protocol.FetchResponse{BaseOffset: 4, HighWatermark: 6, Records: records}.Encode()
+		protocol.WriteResponse(broker, protocol.Response{CorrelationID: req.CorrelationID, Body: body})
+	})
+	payloads, _, err := c.Fetch(5, 1000)
+	if err == nil {
+		t.Error("want an error")
+	}
+	checkPayloads(t, payloads)
+}
+
 func TestFetchInvalidRecords(t *testing.T) {
 	first := record.Append(nil, []byte("a"))
 	both := record.Append(first, []byte("b"))
