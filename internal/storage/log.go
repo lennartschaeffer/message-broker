@@ -72,7 +72,10 @@ type Log struct{
 	mu sync.RWMutex
 	segmentMu sync.RWMutex
 	closed bool
+	lock *os.File // closing it releases the lock
 }
+
+var ErrAlreadyOpen = errors.New("log is already open")
 
 var ErrOffsetNotFound = errors.New("offset not found")
 
@@ -87,7 +90,7 @@ var ErrBatchTooLarge = errors.New("batch doesn't fit in a segment")
 
 var ErrPayloadTooLarge = errors.New("data exceeds maximum byte size")
 
-// closes every segment's files
+// closes every segment's files and releases the lock
 func (l *Log) Close() error {
 	l.mu.Lock()
 	if l.closed { l.mu.Unlock(); return nil }
@@ -106,7 +109,9 @@ func (l *Log) Close() error {
 	l.segmentMu.Lock()
 	res := l.closeSegments()
 	l.segmentMu.Unlock()
-	return errors.Join(syncErr, res)
+
+	lockErr := l.lock.Close() // last, another broker can open the log after this
+	return errors.Join(syncErr, res, lockErr)
 }
 
 func (l *Log) closeSegments() error {
@@ -153,31 +158,43 @@ func Open(dir string, cfg Config) (*Log, error) {
 	if err := os.MkdirAll(l.segmentDir(), 0755); err != nil { return nil, err }
 	if err := os.MkdirAll(l.indexDir(), 0755); err != nil { return nil, err }
 
-	baseOffsets, err := l.listBaseOffsets()
+	// recovery would truncate records that another broker is still writing
+	lock, err := lockFile(filepath.Join(dir, "lock"))
 	if err != nil { return nil, err }
+	l.lock = lock
 
-	if len(baseOffsets) == 0 {
-		if err := l.addSegment(0); err != nil { return nil, err }
-		go l.writeLoop()
-		return l, nil
-	}
-
-	last := len(baseOffsets)-1
-	for _, baseOffset := range baseOffsets[:last] {
-		if err := l.repairSealedSegment(baseOffset); err != nil { return nil, err }
-	}
-	logEntries, indexEntries, lastIndexedPos, err := l.repairLastSegment(baseOffsets[last])
-	if err != nil { return nil, err }
-
-	// all indexes are in place now, so the files can be opened
-	if err := l.openSegments(baseOffsets, logEntries, indexEntries, lastIndexedPos); err != nil {
-		l.closeSegments()
+	if err := l.loadSegments(); err != nil {
+		l.lock.Close()
 		return nil, err
 	}
 
 	go l.writeLoop()
 
 	return l, nil
+}
+
+// repairs and opens the segments on disk, or creates the first one. the directory has to be locked
+func (l *Log) loadSegments() error {
+	baseOffsets, err := l.listBaseOffsets()
+	if err != nil { return err }
+
+	if len(baseOffsets) == 0 {
+		return l.addSegment(0)
+	}
+
+	last := len(baseOffsets)-1
+	for _, baseOffset := range baseOffsets[:last] {
+		if err := l.repairSealedSegment(baseOffset); err != nil { return err }
+	}
+	logEntries, indexEntries, lastIndexedPos, err := l.repairLastSegment(baseOffsets[last])
+	if err != nil { return err }
+
+	// all indexes are in place now, so the files can be opened
+	if err := l.openSegments(baseOffsets, logEntries, indexEntries, lastIndexedPos); err != nil {
+		l.closeSegments()
+		return err
+	}
+	return nil
 }
 
 // returns the base offset of every segment on disk, in ascending order
