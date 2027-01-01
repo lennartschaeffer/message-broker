@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -19,7 +20,7 @@ type Client struct {
 	broken error // set once the connection can't be trusted any more
 }
 
-// timeout applies to connecting, and to each request
+// timeout applies to connecting, and to each request. 0 means no timeout
 func Dial(addr string, timeout time.Duration) (*Client, error) {
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
@@ -33,7 +34,11 @@ func newClient(conn net.Conn, timeout time.Duration) *Client {
 }
 
 func (c *Client) Close() error {
-	return c.conn.Close()
+	err := c.conn.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil // already closed by fail
+	}
+	return err
 }
 
 // returns the offset of the first payload
@@ -57,6 +62,11 @@ func (c *Client) Produce(payloads [][]byte) (int, error) {
 // returns payloads starting at offset, none if it's caught up. the next fetch starts at offset + len(payloads).
 // if a record is corrupt, the payloads before it are returned with the error
 func (c *Client) Fetch(offset, maxBytes int) (payloads [][]byte, highWatermark int, err error) {
+	if maxBytes < 0 {
+		return nil, 0, fmt.Errorf("maxBytes (%d) can't be negative", maxBytes)
+	}
+	maxBytes = min(maxBytes, protocol.MaxFetchRecordBytes)
+
 	req := protocol.FetchRequest{
 		Offset:   uint64(offset),
 		MaxBytes: uint32(maxBytes),
@@ -102,9 +112,11 @@ func (c *Client) roundTrip(requestType protocol.RequestType, body []byte) (proto
 	}
 	c.nextID++
 
-	deadline := time.Now().Add(c.timeout)
-	if err := c.conn.SetDeadline(deadline); err != nil {
-		return c.fail(err)
+	if c.timeout > 0 {
+		deadline := time.Now().Add(c.timeout)
+		if err := c.conn.SetDeadline(deadline); err != nil {
+			return c.fail(err)
+		}
 	}
 
 	err := protocol.WriteRequest(c.conn, req)
@@ -116,6 +128,9 @@ func (c *Client) roundTrip(requestType protocol.RequestType, body []byte) (proto
 	}
 
 	res, err := protocol.ReadResponse(c.conn)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF // we were still waiting for a response
+	}
 	if err != nil {
 		return c.fail(err)
 	}
@@ -131,5 +146,6 @@ func (c *Client) roundTrip(requestType protocol.RequestType, body []byte) (proto
 // every later request returns this error too
 func (c *Client) fail(err error) (protocol.Response, error) {
 	c.broken = fmt.Errorf("connection failed: %w", err)
+	c.conn.Close()
 	return protocol.Response{}, c.broken
 }
