@@ -26,7 +26,7 @@ type BrokerError struct {
 }
 
 func (e BrokerError) Error() string {
-	return fmt.Sprintf("broker returned error code %d", e.Code)
+	return fmt.Sprintf("broker returned error code %d (%s)", e.Code, e.Code)
 }
 
 // timeout applies to connecting, and to each request. 0 means no timeout

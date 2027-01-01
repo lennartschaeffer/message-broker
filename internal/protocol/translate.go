@@ -35,6 +35,25 @@ const (
 	ErrorOffsetOutOfRange   ErrorCode = 5
 )
 
+func (c ErrorCode) String() string {
+	switch c {
+	case ErrorNone:
+		return "none"
+	case ErrorUnknownRequestType:
+		return "unknown request type"
+	case ErrorInvalidRequest:
+		return "invalid request"
+	case ErrorInternal:
+		return "internal error"
+	case ErrorUnsupportedVersion:
+		return "unsupported version"
+	case ErrorOffsetOutOfRange:
+		return "offset out of range"
+	default:
+		return "unknown error"
+	}
+}
+
 const CurrentVersion uint8 = 1
 
 // request:  [size u32][type u8][version u8][correlationID u32][body]
