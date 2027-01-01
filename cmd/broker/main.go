@@ -38,7 +38,10 @@ func run() (err error) {
 		}
 	}()
 
-	server := server.New(log)
+	server, err := server.New(log)
+	if err != nil {
+		return fmt.Errorf("creating the server: %w", err)
+	}
 	listener, err := net.Listen("tcp", ":8080")
 	if err != nil {
 		return fmt.Errorf("starting tcp server: %w", err)

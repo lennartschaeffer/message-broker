@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -29,8 +30,15 @@ type Server struct {
 	connsDone sync.WaitGroup
 }
 
-func New(log *storage.Log) *Server {
-	return &Server{log: log, conns: make(map[net.Conn]struct{})}
+// the largest payload whose record still fits in a fetch response
+const maxFetchablePayloadBytes = protocol.MaxFetchRecordBytes - record.HeaderBytes
+
+// returns an error if the log accepts payloads that are too large to fetch
+func New(log *storage.Log) (*Server, error) {
+	if log.MaxPayloadBytes() > maxFetchablePayloadBytes {
+		return nil, fmt.Errorf("MaxPayloadBytes (%d) is too large to fetch, must be at most %d", log.MaxPayloadBytes(), maxFetchablePayloadBytes)
+	}
+	return &Server{log: log, conns: make(map[net.Conn]struct{})}, nil
 }
 
 // accepts connections until the listener is closed, then returns net.ErrClosed
@@ -129,6 +137,7 @@ func (s *Server) serveConn(conn net.Conn) {
 		}
 		res := s.handle(req)
 		if err := protocol.WriteResponse(conn, res); err != nil {
+			log.Printf("error writing response: %v", err)
 			break
 		}
 	}

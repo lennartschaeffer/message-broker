@@ -90,6 +90,8 @@ var ErrBatchTooLarge = errors.New("batch doesn't fit in a segment")
 
 var ErrPayloadTooLarge = errors.New("data exceeds maximum byte size")
 
+func (l *Log) MaxPayloadBytes() int { return l.cfg.MaxPayloadBytes }
+
 // closes every segment's files and releases the lock
 func (l *Log) Close() error {
 	l.mu.Lock()
