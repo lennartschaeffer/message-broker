@@ -23,7 +23,7 @@ type result struct {
 	requests  int // successful only
 	errors    int
 	latencies *hdrhistogram.Histogram // in nanoseconds
-	err       error                   // what stopped the worker early, if anything
+	err       error                   // the first BrokerError, and what stopped the worker early
 }
 
 func newHistogram() *hdrhistogram.Histogram {
@@ -40,14 +40,14 @@ type config struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(parseFlags()); err != nil {
 		fmt.Fprintln(os.Stderr, "loadgen:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	cfg := parseFlags()
+// returns an error if any request failed
+func run(cfg config) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
@@ -57,6 +57,9 @@ func run() error {
 		return fmt.Errorf("connecting to the broker: %w", err)
 	}
 	defer closeAll(clients)
+
+	fmt.Printf("addr: %s, conns: %d, size: %d bytes, records per request: %d, duration: %s, warmup: %s\n",
+		cfg.addr, cfg.conns, cfg.recordSize, cfg.records, cfg.duration, cfg.warmup)
 
 	payloads := makePayloads(cfg.records, cfg.recordSize)
 	warmupEnd := time.Now().Add(cfg.warmup)
@@ -189,29 +192,28 @@ func runWorker(c *client.Client, payloads [][]byte, warmupEnd, end time.Time) re
 		_, err := c.Produce(payloads)
 		timeTaken := time.Since(startTime)
 		if startTime.Before(warmupEnd) {
-			if err != nil && !errors.As(err, &client.BrokerError{}) {
-				res.err = err
+			if err != nil {
+				res.err = fmt.Errorf("during warmup: %w", err)
 				return res
 			}
 			continue
 		}
 		if err != nil {
-			if errors.As(err, &client.BrokerError{}) {
-				res.errors++
-				continue
-			} else {
-				res.errors++
-				res.err = err
+			res.errors++
+			if !errors.As(err, &client.BrokerError{}) {
+				res.err = errors.Join(res.err, err)
 				return res
 			}
-
+			if res.err == nil {
+				res.err = err
+			}
+			continue
 		}
 		res.requests++
 		if err := res.latencies.RecordValue(timeTaken.Nanoseconds()); err != nil {
-			res.err = err
+			res.err = errors.Join(res.err, err)
 			return res
 		}
-
 	}
 	return res
 }
