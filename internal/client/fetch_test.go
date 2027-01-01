@@ -38,6 +38,7 @@ func TestFetch(t *testing.T) {
 		{"last record cut short", 0, 3*recordBytes - 1, []string{"a", "b"}},
 		{"first record larger than maxBytes", 0, 1, []string{"a"}},
 		{"caught up", 3, 1000, nil},
+		{"maxBytes larger than a uint32", 0, 1 << 32, []string{"a", "b", "c"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,6 +53,9 @@ func TestFetch(t *testing.T) {
 		})
 	}
 
+	if _, _, err := c.Fetch(0, -1); err == nil {
+		t.Error("negative maxBytes: want an error")
+	}
 	if _, _, err := c.Fetch(4, 1000); err == nil {
 		t.Error("past the high watermark: want an error")
 	}

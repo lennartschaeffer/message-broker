@@ -139,17 +139,66 @@ func checkBroken(t *testing.T, c *Client, want error) {
 }
 
 func TestTimeoutBreaksConnection(t *testing.T) {
-	requestRead := make(chan struct{})
-	c := startFakeBroker(t, 100*time.Millisecond, func(net.Conn, protocol.Request) {
-		close(requestRead) // never answers
+	disconnected := make(chan error, 1)
+	c := startFakeBroker(t, 100*time.Millisecond, func(broker net.Conn, _ protocol.Request) {
+		_, err := protocol.ReadRequest(broker) // never answers, just waits for the client to hang up
+		disconnected <- err
 	})
 
 	_, err := c.Produce([][]byte{[]byte("a")})
 	if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("err = %v, want a timeout", err)
 	}
-	<-requestRead
+	select {
+	case err := <-disconnected:
+		if err != io.EOF {
+			t.Errorf("broker got %v, want io.EOF", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the connection is still open after a timeout")
+	}
 	checkBroken(t, c, err)
+}
+
+// over TCP, since closing a pipe twice isn't an error
+func TestBrokerDisconnects(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		protocol.ReadRequest(conn)
+		conn.Close()
+	}()
+
+	c, err := Dial(listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	_, err = c.Produce([][]byte{[]byte("a")})
+	if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		t.Errorf("err = %v, want io.ErrUnexpectedEOF and not io.EOF", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+func TestNoTimeout(t *testing.T) {
+	c, _ := startBroker(t)
+	addr := c.conn.RemoteAddr().String()
+
+	unlimited, err := Dial(addr, 0)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer unlimited.Close()
+	checkProduce(t, unlimited, 0, "a")
 }
 
 func TestDisconnectMidResponse(t *testing.T) {
