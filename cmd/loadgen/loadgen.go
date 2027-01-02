@@ -35,7 +35,10 @@ type config struct {
 	conns      int
 	recordSize int
 	records    int // per request
-	rate       int // requests per second over all connections, 0 for no limit
+	rate       int // requests per second over all workers, 0 for no limit
+	workers    int // per connection, they share its producer
+	batch      int // most records in a producer's batch, 0 for no producer
+	linger     time.Duration
 	duration   time.Duration
 	warmup     time.Duration
 }
@@ -59,13 +62,26 @@ func run(cfg config) error {
 	}
 	defer closeAll(clients)
 
+	payloads := makePayloads(cfg.records, cfg.recordSize)
+	senders := produceSenders(clients, payloads)
+	if cfg.batch > 0 {
+		producers, err := newProducers(clients, cfg)
+		if err != nil {
+			return fmt.Errorf("creating the producers: %w", err)
+		}
+		defer closeProducers(producers)
+		senders = batchSenders(producers, cfg.workers, payloads[0])
+	}
+
 	fmt.Printf("addr: %s, conns: %d, size: %d bytes, records per request: %d, rate: %d, duration: %s, warmup: %s\n",
 		cfg.addr, cfg.conns, cfg.recordSize, cfg.records, cfg.rate, cfg.duration, cfg.warmup)
+	if cfg.batch > 0 {
+		fmt.Printf("workers per conn: %d, batch: %d, linger: %s\n", cfg.workers, cfg.batch, cfg.linger)
+	}
 
-	payloads := makePayloads(cfg.records, cfg.recordSize)
 	warmupEnd := time.Now().Add(cfg.warmup)
 	end := warmupEnd.Add(cfg.duration)
-	results := runWorkers(clients, payloads, cfg.rate, warmupEnd, end)
+	results := runWorkers(senders, cfg.rate, warmupEnd, end)
 	elapsed := time.Since(warmupEnd)
 	res := combine(results)
 
@@ -117,22 +133,74 @@ func closeAll(clients []*client.Client) {
 	}
 }
 
-// runs one worker per client and waits for all of them
-func runWorkers(clients []*client.Client, payloads [][]byte, rate int, warmupEnd, end time.Time) []result {
-	results := make([]result, len(clients))
+func newProducers(clients []*client.Client, cfg config) ([]*client.Producer, error) {
+	var producers []*client.Producer
+	for _, c := range clients {
+		p, err := client.NewProducer(c, client.ProducerConfig{
+			MaxBatchRecords: cfg.batch,
+			MaxRecordBytes:  cfg.recordSize,
+			Linger:          cfg.linger,
+		})
+		if err != nil {
+			closeProducers(producers)
+			return nil, err
+		}
+		producers = append(producers, p)
+	}
+	return producers, nil
+}
+
+func closeProducers(producers []*client.Producer) {
+	for _, p := range producers {
+		p.Close()
+	}
+}
+
+// sends one request and waits for the reply
+type sender func() error
+
+// one per client
+func produceSenders(clients []*client.Client, payloads [][]byte) []sender {
+	var senders []sender
+	for _, c := range clients {
+		senders = append(senders, func() error {
+			_, err := c.Produce(payloads)
+			return err
+		})
+	}
+	return senders
+}
+
+// one per worker, those on the same connection share its producer
+func batchSenders(producers []*client.Producer, workersPerConn int, payload []byte) []sender {
+	var senders []sender
+	for _, p := range producers {
+		for range workersPerConn {
+			senders = append(senders, func() error {
+				_, err := p.Send(payload)
+				return err
+			})
+		}
+	}
+	return senders
+}
+
+// runs one worker per sender and waits for all of them
+func runWorkers(senders []sender, rate int, warmupEnd, end time.Time) []result {
+	results := make([]result, len(senders))
 	var interval, stagger time.Duration
 	if rate > 0 {
 		stagger = time.Second / time.Duration(rate)
-		interval = time.Second * time.Duration(len(clients)) / time.Duration(rate)
+		interval = time.Second * time.Duration(len(senders)) / time.Duration(rate)
 	}
 	start := time.Now()
 
 	var wg sync.WaitGroup
-	for i, cl := range clients {
+	for i, send := range senders {
 		wg.Go(func() {
 			// runs in its own goroutine
 			workerStart := start.Add(time.Duration(i) * stagger)
-			res := runWorker(cl, payloads, workerStart, interval, warmupEnd, end)
+			res := runWorker(send, workerStart, interval, warmupEnd, end)
 			results[i] = res
 		})
 	}
@@ -161,7 +229,10 @@ func parseFlags() config {
 	flag.IntVar(&cfg.conns, "conns", 1, "number of connections")
 	flag.IntVar(&cfg.recordSize, "size", 1024, "size of each record in bytes")
 	flag.IntVar(&cfg.records, "records", 1, "records per request")
-	flag.IntVar(&cfg.rate, "rate", 0, "target requests per second over all connections, 0 for as fast as possible")
+	flag.IntVar(&cfg.rate, "rate", 0, "target requests per second over all workers, 0 for as fast as possible")
+	flag.IntVar(&cfg.workers, "workers", 1, "workers per connection, more than 1 needs -batch")
+	flag.IntVar(&cfg.batch, "batch", 0, "send through a batching producer, with at most this many records per batch")
+	flag.DurationVar(&cfg.linger, "linger", 0, "how long a batch waits for more records, needs -batch")
 	flag.DurationVar(&cfg.duration, "duration", 10*time.Second, "how long to measure for, after the warmup")
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "how long to send requests before measuring")
 	flag.Parse()
@@ -180,6 +251,21 @@ func (cfg config) validate() error {
 	}
 	if cfg.rate < 0 {
 		return fmt.Errorf("-rate can't be negative, got %d", cfg.rate)
+	}
+	if cfg.workers <= 0 {
+		return fmt.Errorf("-workers must be positive, got %d", cfg.workers)
+	}
+	if cfg.batch < 0 {
+		return fmt.Errorf("-batch can't be negative, got %d", cfg.batch)
+	}
+	if cfg.linger < 0 {
+		return fmt.Errorf("-linger can't be negative, got %s", cfg.linger)
+	}
+	if cfg.batch == 0 && (cfg.workers > 1 || cfg.linger > 0) {
+		return errors.New("-workers and -linger need -batch")
+	}
+	if cfg.batch > 0 && cfg.records > 1 {
+		return errors.New("-records can't be used with -batch, each worker sends one record at a time")
 	}
 	if cfg.duration <= 0 {
 		return fmt.Errorf("-duration must be positive, got %s", cfg.duration)
@@ -200,7 +286,7 @@ func makePayloads(records, size int) [][]byte {
 
 // sends one request at a time until end, only recording those scheduled after the warmup.
 // an interval of 0 means as fast as possible
-func runWorker(c *client.Client, payloads [][]byte, start time.Time, interval time.Duration, warmupEnd, end time.Time) result {
+func runWorker(send sender, start time.Time, interval time.Duration, warmupEnd, end time.Time) result {
 	res := result{latencies: newHistogram()}
 	for scheduled := start; !scheduled.After(end); scheduled = scheduled.Add(interval) {
 		if interval > 0 {
@@ -211,7 +297,7 @@ func runWorker(c *client.Client, payloads [][]byte, start time.Time, interval ti
 		if time.Now().After(end) {
 			break
 		}
-		_, err := c.Produce(payloads)
+		err := send()
 		latency := time.Since(scheduled) // includes time spent behind schedule
 		if scheduled.Before(warmupEnd) {
 			if err != nil {

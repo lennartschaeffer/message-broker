@@ -56,7 +56,7 @@ func runLoadAtRate(t *testing.T, addr string, conns int, payloads [][]byte, rate
 
 	warmupEnd := time.Now().Add(warmup)
 	end := warmupEnd.Add(duration)
-	return combine(runWorkers(clients, payloads, rate, warmupEnd, end))
+	return combine(runWorkers(produceSenders(clients, payloads), rate, warmupEnd, end))
 }
 
 // accepts one connection and replies right away, except for one request that takes 200 ms
@@ -168,9 +168,54 @@ func TestRunReturnsRequestErrors(t *testing.T) {
 		conns:      2,
 		recordSize: maxPayloadBytes + 1,
 		records:    1,
+		workers:    1,
 		duration:   50 * time.Millisecond,
 	})
 	wantInvalidRequest(t, err)
+}
+
+func TestBatchingMatchesLog(t *testing.T) {
+	addr, log := startBroker(t)
+	clients, err := dialAll(addr, 2)
+	if err != nil {
+		t.Fatalf("dialAll: %v", err)
+	}
+	defer closeAll(clients)
+	producers, err := newProducers(clients, config{recordSize: 100, batch: 8, linger: time.Millisecond})
+	if err != nil {
+		t.Fatalf("newProducers: %v", err)
+	}
+	defer closeProducers(producers)
+
+	now := time.Now()
+	senders := batchSenders(producers, 8, make([]byte, 100))
+	res := combine(runWorkers(senders, 0, now, now.Add(100*time.Millisecond)))
+
+	if res.err != nil || res.requests == 0 {
+		t.Fatalf("requests = %d, err = %v, want some and no error", res.requests, res.err)
+	}
+	if got := recordsInLog(t, log); got != res.requests {
+		t.Errorf("log has %d records, want %d", got, res.requests)
+	}
+}
+
+func TestInvalidBatchingFlags(t *testing.T) {
+	valid := config{conns: 1, recordSize: 1, records: 1, workers: 1, duration: time.Second}
+	if err := valid.validate(); err != nil {
+		t.Fatalf("valid config: %v", err)
+	}
+	for name, change := range map[string]func(*config){
+		"workers without batch": func(c *config) { c.workers = 2 },
+		"linger without batch":  func(c *config) { c.linger = time.Millisecond },
+		"records with batch":    func(c *config) { c.batch, c.records = 10, 2 },
+		"no workers":            func(c *config) { c.workers = 0 },
+	} {
+		cfg := valid
+		change(&cfg)
+		if err := cfg.validate(); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
 }
 
 func TestWarmupIsNotReported(t *testing.T) {
