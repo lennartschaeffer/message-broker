@@ -48,6 +48,7 @@ func run() (err error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	fmt.Println("started tcp server!")
 
 	go server.Serve(listener)
 
