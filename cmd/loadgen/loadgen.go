@@ -15,7 +15,7 @@ import (
 const (
 	requestTimeout     = 10 * time.Second
 	minLatency         = time.Microsecond
-	maxLatency         = 2 * requestTimeout
+	maxLatency         = time.Hour // includes time spent behind schedule
 	significantFigures = 3
 )
 
@@ -35,6 +35,7 @@ type config struct {
 	conns      int
 	recordSize int
 	records    int // per request
+	rate       int // requests per second over all connections, 0 for no limit
 	duration   time.Duration
 	warmup     time.Duration
 }
@@ -58,13 +59,13 @@ func run(cfg config) error {
 	}
 	defer closeAll(clients)
 
-	fmt.Printf("addr: %s, conns: %d, size: %d bytes, records per request: %d, duration: %s, warmup: %s\n",
-		cfg.addr, cfg.conns, cfg.recordSize, cfg.records, cfg.duration, cfg.warmup)
+	fmt.Printf("addr: %s, conns: %d, size: %d bytes, records per request: %d, rate: %d, duration: %s, warmup: %s\n",
+		cfg.addr, cfg.conns, cfg.recordSize, cfg.records, cfg.rate, cfg.duration, cfg.warmup)
 
 	payloads := makePayloads(cfg.records, cfg.recordSize)
 	warmupEnd := time.Now().Add(cfg.warmup)
 	end := warmupEnd.Add(cfg.duration)
-	results := runWorkers(clients, payloads, warmupEnd, end)
+	results := runWorkers(clients, payloads, cfg.rate, warmupEnd, end)
 	elapsed := time.Since(warmupEnd)
 	res := combine(results)
 
@@ -85,6 +86,10 @@ func run(cfg config) error {
 	secondsElapsed := elapsed.Seconds()
 	msgsPerS := float64(messages) / secondsElapsed
 	mbPerS := float64(bytesSent) / 1e6 / secondsElapsed
+	if cfg.rate > 0 {
+		achieved := float64(res.requests) / secondsElapsed
+		fmt.Printf("requests/s: %.0f, target: %d\n", achieved, cfg.rate)
+	}
 	fmt.Println("messages sent:", messages)
 	fmt.Printf("msgs/s: %.0f\n", msgsPerS)
 	fmt.Printf("MB/s: %.2f\n", mbPerS)
@@ -113,13 +118,21 @@ func closeAll(clients []*client.Client) {
 }
 
 // runs one worker per client and waits for all of them
-func runWorkers(clients []*client.Client, payloads [][]byte, warmupEnd, end time.Time) []result {
+func runWorkers(clients []*client.Client, payloads [][]byte, rate int, warmupEnd, end time.Time) []result {
 	results := make([]result, len(clients))
+	var interval, stagger time.Duration
+	if rate > 0 {
+		stagger = time.Second / time.Duration(rate)
+		interval = time.Second * time.Duration(len(clients)) / time.Duration(rate)
+	}
+	start := time.Now()
+
 	var wg sync.WaitGroup
 	for i, cl := range clients {
 		wg.Go(func() {
 			// runs in its own goroutine
-			res := runWorker(cl, payloads, warmupEnd, end)
+			workerStart := start.Add(time.Duration(i) * stagger)
+			res := runWorker(cl, payloads, workerStart, interval, warmupEnd, end)
 			results[i] = res
 		})
 	}
@@ -148,6 +161,7 @@ func parseFlags() config {
 	flag.IntVar(&cfg.conns, "conns", 1, "number of connections")
 	flag.IntVar(&cfg.recordSize, "size", 1024, "size of each record in bytes")
 	flag.IntVar(&cfg.records, "records", 1, "records per request")
+	flag.IntVar(&cfg.rate, "rate", 0, "target requests per second over all connections, 0 for as fast as possible")
 	flag.DurationVar(&cfg.duration, "duration", 10*time.Second, "how long to measure for, after the warmup")
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "how long to send requests before measuring")
 	flag.Parse()
@@ -163,6 +177,9 @@ func (cfg config) validate() error {
 	}
 	if cfg.records <= 0 {
 		return fmt.Errorf("-records must be positive, got %d", cfg.records)
+	}
+	if cfg.rate < 0 {
+		return fmt.Errorf("-rate can't be negative, got %d", cfg.rate)
 	}
 	if cfg.duration <= 0 {
 		return fmt.Errorf("-duration must be positive, got %s", cfg.duration)
@@ -181,17 +198,22 @@ func makePayloads(records, size int) [][]byte {
 	return res
 }
 
-// sends one request at a time until end, only recording those that start after the warmup
-func runWorker(c *client.Client, payloads [][]byte, warmupEnd, end time.Time) result {
+// sends one request at a time until end, only recording those scheduled after the warmup.
+// an interval of 0 means as fast as possible
+func runWorker(c *client.Client, payloads [][]byte, start time.Time, interval time.Duration, warmupEnd, end time.Time) result {
 	res := result{latencies: newHistogram()}
-	for {
-		startTime := time.Now()
-		if startTime.After(end) {
+	for scheduled := start; !scheduled.After(end); scheduled = scheduled.Add(interval) {
+		if interval > 0 {
+			time.Sleep(time.Until(scheduled))
+		} else {
+			scheduled = time.Now()
+		}
+		if time.Now().After(end) {
 			break
 		}
 		_, err := c.Produce(payloads)
-		timeTaken := time.Since(startTime)
-		if startTime.Before(warmupEnd) {
+		latency := time.Since(scheduled) // includes time spent behind schedule
+		if scheduled.Before(warmupEnd) {
 			if err != nil {
 				res.err = fmt.Errorf("during warmup: %w", err)
 				return res
@@ -210,7 +232,7 @@ func runWorker(c *client.Client, payloads [][]byte, warmupEnd, end time.Time) re
 			continue
 		}
 		res.requests++
-		if err := res.latencies.RecordValue(timeTaken.Nanoseconds()); err != nil {
+		if err := res.latencies.RecordValue(latency.Nanoseconds()); err != nil {
 			res.err = errors.Join(res.err, err)
 			return res
 		}

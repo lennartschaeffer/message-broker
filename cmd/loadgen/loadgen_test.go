@@ -43,6 +43,11 @@ func startBroker(t *testing.T) (addr string, log *storage.Log) {
 
 func runLoad(t *testing.T, addr string, conns int, payloads [][]byte, warmup, duration time.Duration) result {
 	t.Helper()
+	return runLoadAtRate(t, addr, conns, payloads, 0, warmup, duration)
+}
+
+func runLoadAtRate(t *testing.T, addr string, conns int, payloads [][]byte, rate int, warmup, duration time.Duration) result {
+	t.Helper()
 	clients, err := dialAll(addr, conns)
 	if err != nil {
 		t.Fatalf("dialAll: %v", err)
@@ -51,7 +56,50 @@ func runLoad(t *testing.T, addr string, conns int, payloads [][]byte, warmup, du
 
 	warmupEnd := time.Now().Add(warmup)
 	end := warmupEnd.Add(duration)
-	return combine(runWorkers(clients, payloads, warmupEnd, end))
+	return combine(runWorkers(clients, payloads, rate, warmupEnd, end))
+}
+
+// accepts one connection and replies right away, except for one request that takes 200 ms
+func startStallingBroker(t *testing.T) (addr string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := 0; ; i++ {
+			req, err := protocol.ReadRequest(conn)
+			if err != nil {
+				return
+			}
+			if i == 10 {
+				time.Sleep(200 * time.Millisecond)
+			}
+			body := protocol.ProduceResponse{BaseOffset: uint64(i)}.Encode()
+			res := protocol.Response{CorrelationID: req.CorrelationID, Body: body}
+			if err := protocol.WriteResponse(conn, res); err != nil {
+				return
+			}
+		}
+	}()
+	return listener.Addr().String()
+}
+
+func countSlower(res result, limit time.Duration) int {
+	count := 0
+	for _, bar := range res.latencies.Distribution() {
+		if bar.From >= int64(limit) {
+			count += int(bar.Count)
+		}
+	}
+	return count
 }
 
 func recordsInLog(t *testing.T, log *storage.Log) int {
@@ -139,6 +187,35 @@ func TestWarmupIsNotReported(t *testing.T) {
 	}
 	if got := recordsInLog(t, log); got <= res.requests {
 		t.Errorf("log has %d records, want more than the %d reported", got, res.requests)
+	}
+}
+
+func TestRateCountsRequestsDelayedByStall(t *testing.T) {
+	addr := startStallingBroker(t)
+	payloads := makePayloads(1, 100)
+
+	res := runLoadAtRate(t, addr, 1, payloads, 200, 0, 500*time.Millisecond)
+
+	if res.err != nil {
+		t.Fatalf("err = %v, want none", res.err)
+	}
+	// one request every 5 ms, so about 30 were due in the first 150 ms of the stall
+	if got := countSlower(res, 50*time.Millisecond); got < 20 || got > 40 {
+		t.Errorf("%d requests took over 50ms, want about 30", got)
+	}
+}
+
+func TestRateIsReached(t *testing.T) {
+	addr, _ := startBroker(t)
+	payloads := makePayloads(1, 100)
+
+	res := runLoadAtRate(t, addr, 4, payloads, 200, 100*time.Millisecond, 500*time.Millisecond)
+
+	if res.err != nil {
+		t.Fatalf("err = %v, want none", res.err)
+	}
+	if res.requests < 80 || res.requests > 110 {
+		t.Errorf("requests = %d, want about 100", res.requests)
 	}
 }
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# usage: ./scripts/loadtest.sh, or RUNS=1 DURATION=2s WARMUP=1s ./scripts/loadtest.sh for a quick try
+# usage: ./scripts/loadtest.sh [max|rate]
+# quick try: RUNS=1 DURATION=2s WARMUP=1s ./scripts/loadtest.sh
 set -euo pipefail
 export LC_ALL=C
 
@@ -7,7 +8,16 @@ RUNS=${RUNS:-5}
 DURATION=${DURATION:-30s}
 WARMUP=${WARMUP:-2s}
 SIZE=1024
-CONFIGS=("1 1" "8 1" "64 1" "64 100") # conns, records per request
+
+# conns, records per request, requests/s (0 for no limit)
+case "${1:-max}" in
+max) CONFIGS=("1 1 0" "8 1 0" "64 1 0" "64 100 0") ;;
+rate) CONFIGS=("64 1 4500" "64 1 6300" "64 1 8100") ;; # 50%, 70% and 90% of 8968/s
+*)
+	echo "usage: $0 [max|rate]" >&2
+	exit 1
+	;;
+esac
 
 cd "$(dirname "$0")/.."
 commit=$(git describe --always --dirty --exclude '*')
@@ -87,11 +97,11 @@ go build -o "$tmp/loadgen" ./cmd/loadgen
 
 for run in $(seq "$RUNS"); do
 	for config in "${CONFIGS[@]}"; do
-		read -r conns records <<<"$config"
-		echo "run $run/$RUNS: $conns conns, $records records per request" >&2
+		read -r conns records rate <<<"$config"
+		echo "run $run/$RUNS: $conns conns, $records records per request, rate $rate" >&2
 
 		start_broker
-		if ! "$tmp/loadgen" -conns "$conns" -records "$records" -size "$SIZE" \
+		if ! "$tmp/loadgen" -conns "$conns" -records "$records" -rate "$rate" -size "$SIZE" \
 			-warmup "$WARMUP" -duration "$DURATION" >"$tmp/output" 2>&1; then
 			echo "loadgen failed:" >&2
 			cat "$tmp/output" "$tmp/broker.log" >&2
@@ -100,7 +110,7 @@ for run in $(seq "$RUNS"); do
 		stop_broker
 
 		{ echo "== run $run"; cat "$tmp/output"; echo; } >>"$raw"
-		parse "$tmp/output" >>"$tmp/$conns-$records"
+		parse "$tmp/output" >>"$tmp/$conns-$records-$rate"
 	done
 done
 
@@ -111,15 +121,17 @@ done
 	else
 		echo "- $(uname -srm), $(go env GOVERSION)"
 	fi
-	echo "- \`go run ./cmd/loadgen -conns N -records N -size $SIZE -warmup $WARMUP -duration $DURATION\`"
+	echo "- \`go run ./cmd/loadgen -conns N -records N -rate N -size $SIZE -warmup $WARMUP -duration $DURATION\`"
 	echo "- median of $RUNS runs, taken separately for each column. new broker and empty log for every run"
 	echo
-	echo "| conns | records/request | msgs/s | MB/s | p50 (ms) | p99 (ms) | p999 (ms) |"
-	echo "| ----- | --------------- | ------ | ---- | -------- | -------- | --------- |"
+	echo "| conns | records/request | target requests/s | msgs/s | MB/s | p50 (ms) | p99 (ms) | p999 (ms) |"
+	echo "| ----- | --------------- | ----------------- | ------ | ---- | -------- | -------- | --------- |"
 	for config in "${CONFIGS[@]}"; do
-		read -r conns records <<<"$config"
-		file="$tmp/$conns-$records"
-		printf '| %d | %d | %.0f | %.2f | %.2f | %.2f | %.2f |\n' "$conns" "$records" \
+		read -r conns records rate <<<"$config"
+		file="$tmp/$conns-$records-$rate"
+		target=$rate
+		if [ "$rate" = 0 ]; then target="no limit"; fi
+		printf '| %d | %d | %s | %.0f | %.2f | %.2f | %.2f | %.2f |\n' "$conns" "$records" "$target" \
 			"$(median "$file" 1)" "$(median "$file" 2)" "$(median "$file" 3)" \
 			"$(median "$file" 4)" "$(median "$file" 5)"
 	done
