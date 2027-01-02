@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage: ./scripts/loadtest.sh [max|rate]
+# usage: ./scripts/loadtest.sh [max|rate|batch]
 # quick try: RUNS=1 DURATION=2s WARMUP=1s ./scripts/loadtest.sh
 set -euo pipefail
 export LC_ALL=C
@@ -9,12 +9,20 @@ DURATION=${DURATION:-30s}
 WARMUP=${WARMUP:-2s}
 SIZE=1024
 
-# conns, records per request, requests/s (0 for no limit)
+# loadgen flags for each setup
 case "${1:-max}" in
-max) CONFIGS=("1 1 0" "8 1 0" "64 1 0" "64 100 0") ;;
-rate) CONFIGS=("64 1 4500" "64 1 6300" "64 1 8100") ;; # 50%, 70% and 90% of 8968/s
+max) CONFIGS=("-conns 1" "-conns 8" "-conns 64" "-conns 64 -records 100") ;;
+rate) CONFIGS=("-conns 64 -rate 4500" "-conns 64 -rate 6300" "-conns 64 -rate 8100") ;; # 50%, 70% and 90% of 8968/s
+batch)
+	CONFIGS=(
+		"-conns 64"
+		"-conns 1 -workers 64 -batch 64"
+		"-conns 1 -workers 64 -batch 64 -linger 1ms"
+		"-conns 1 -workers 1 -batch 64 -linger 1ms"
+	)
+	;;
 *)
-	echo "usage: $0 [max|rate]" >&2
+	echo "usage: $0 [max|rate|batch]" >&2
 	exit 1
 	;;
 esac
@@ -96,12 +104,12 @@ go build -o "$tmp/broker" ./cmd/broker
 go build -o "$tmp/loadgen" ./cmd/loadgen
 
 for run in $(seq "$RUNS"); do
-	for config in "${CONFIGS[@]}"; do
-		read -r conns records rate <<<"$config"
-		echo "run $run/$RUNS: $conns conns, $records records per request, rate $rate" >&2
+	for i in "${!CONFIGS[@]}"; do
+		read -ra flags <<<"${CONFIGS[$i]}"
+		echo "run $run/$RUNS: ${CONFIGS[$i]}" >&2
 
 		start_broker
-		if ! "$tmp/loadgen" -conns "$conns" -records "$records" -rate "$rate" -size "$SIZE" \
+		if ! "$tmp/loadgen" "${flags[@]}" -size "$SIZE" \
 			-warmup "$WARMUP" -duration "$DURATION" >"$tmp/output" 2>&1; then
 			echo "loadgen failed:" >&2
 			cat "$tmp/output" "$tmp/broker.log" >&2
@@ -110,7 +118,7 @@ for run in $(seq "$RUNS"); do
 		stop_broker
 
 		{ echo "== run $run"; cat "$tmp/output"; echo; } >>"$raw"
-		parse "$tmp/output" >>"$tmp/$conns-$records-$rate"
+		parse "$tmp/output" >>"$tmp/results-$i"
 	done
 done
 
@@ -121,17 +129,14 @@ done
 	else
 		echo "- $(uname -srm), $(go env GOVERSION)"
 	fi
-	echo "- \`go run ./cmd/loadgen -conns N -records N -rate N -size $SIZE -warmup $WARMUP -duration $DURATION\`"
+	echo "- \`go run ./cmd/loadgen FLAGS -size $SIZE -warmup $WARMUP -duration $DURATION\`"
 	echo "- median of $RUNS runs, taken separately for each column. new broker and empty log for every run"
 	echo
-	echo "| conns | records/request | target requests/s | msgs/s | MB/s | p50 (ms) | p99 (ms) | p999 (ms) |"
-	echo "| ----- | --------------- | ----------------- | ------ | ---- | -------- | -------- | --------- |"
-	for config in "${CONFIGS[@]}"; do
-		read -r conns records rate <<<"$config"
-		file="$tmp/$conns-$records-$rate"
-		target=$rate
-		if [ "$rate" = 0 ]; then target="no limit"; fi
-		printf '| %d | %d | %s | %.0f | %.2f | %.2f | %.2f | %.2f |\n' "$conns" "$records" "$target" \
+	echo "| flags | msgs/s | MB/s | p50 (ms) | p99 (ms) | p999 (ms) |"
+	echo "| ----- | ------ | ---- | -------- | -------- | --------- |"
+	for i in "${!CONFIGS[@]}"; do
+		file="$tmp/results-$i"
+		printf '| `%s` | %.0f | %.2f | %.2f | %.2f | %.2f |\n' "${CONFIGS[$i]}" \
 			"$(median "$file" 1)" "$(median "$file" 2)" "$(median "$file" 3)" \
 			"$(median "$file" 4)" "$(median "$file" 5)"
 	done
