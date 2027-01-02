@@ -15,6 +15,8 @@ const (
 	responseHeaderBytes = 4 + 2
 )
 
+const MaxRequestBodyBytes = MaxFrameBytes - requestHeaderBytes
+
 var ErrInvalidFrameSize = errors.New("invalid frame size")
 
 type RequestType uint8
